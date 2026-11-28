@@ -9,6 +9,7 @@ import { listTransactions } from '../db/repo/transactions'
 import { listCategories } from '../db/repo/categories'
 import { listFriends } from '../db/repo/friends'
 import { suppressionHash } from '../core/fingerprint'
+import { isListedBackup, runBackup } from './auto'
 import type { Transaction } from '@shared/types'
 
 const MAGIC = Buffer.from('ETBK1')
@@ -34,7 +35,7 @@ export async function exportCsv(): Promise<string | null> {
     const s = v === null || v === undefined ? '' : String(v)
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
   }
-  const header = ['date', 'time', 'payee', 'amount', 'my_share', 'direction', 'kind', 'category', 'friend', 'channel', 'source', 'vpa', 'ref_no', 'narration', 'note']
+  const header = ['date', 'time', 'payee', 'amount', 'my_share', 'waived', 'waiver_note', 'direction', 'kind', 'category', 'friend', 'channel', 'source', 'vpa', 'ref_no', 'narration', 'note']
   const lines = [header.join(',')]
   for (const t of rows) {
     lines.push(
@@ -44,6 +45,8 @@ export async function exportCsv(): Promise<string | null> {
         t.payee,
         (t.amountPaise / 100).toFixed(2),
         t.mySharePaise === null ? '' : (t.mySharePaise / 100).toFixed(2),
+        t.waivedPaise ? (t.waivedPaise / 100).toFixed(2) : '',
+        t.waiverNote ?? '',
         t.direction,
         t.kind,
         t.categoryParts.length
@@ -115,7 +118,7 @@ function scrub(path: string): void {
 }
 
 /** Settings tied to this Mac's Keychain secrets (or to how deletions are remembered), kept across a restore. */
-const KEEP_ON_RESTORE = ['gmail_user', 'gmail_auth', 'gmail_oauth_client_id', 'ai_profiles', 'ai_active', 'ai_privacy']
+const KEEP_ON_RESTORE = ['backup_dir', 'gmail_user', 'gmail_auth', 'gmail_oauth_client_id', 'ai_profiles', 'ai_active', 'ai_privacy']
 
 export async function restoreDatabase(passphrase: string, dbPath: string): Promise<boolean> {
   const res = await dialog.showOpenDialog({
@@ -153,6 +156,40 @@ export async function restoreDatabase(passphrase: string, dbPath: string): Promi
   })
   if (confirm.response !== 0) return false
 
+  // Encrypted safety copy instead of a plaintext one that later deletes would never reach.
+  writeFileSync(`${dbPath}.before-restore.etbk`, encrypt(readFileSync(dbPath), passphrase))
+  scrub(`${dbPath}.before-restore`) // plaintext copy left by older versions
+  replaceDatabase(plain, dbPath)
+  return true
+}
+
+/**
+ * Restores one of the automatic backups. A copy of the current data is taken first, into the same
+ * folder, so the restore itself can be undone the same way.
+ */
+export async function restoreFromBackup(path: string, dbPath: string): Promise<boolean> {
+  if (!isListedBackup(path)) throw new Error('That file is not one of your backups')
+  const plain = readFileSync(path)
+  if (plain.subarray(0, 15).toString() !== 'SQLite format 3') throw new Error('That backup is not a database')
+  const confirm = await dialog.showMessageBox({
+    type: 'warning',
+    buttons: ['Restore', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `Go back to the backup from ${dayjs(statSync(path).mtime).format('D MMM YYYY, h:mm a')}?`,
+    detail:
+      'Your current data is backed up first, so you can come back to it from the same list. ' +
+      'Gmail and AI connections stay as they are, and anything you deleted stays deleted.'
+  })
+  if (confirm.response !== 0) return false
+  const safety = runBackup({ force: true, suffix: 'before-restore' })
+  if (!safety.written) throw new Error("Couldn't back up the current data first, so nothing was restored")
+  replaceDatabase(plain, dbPath)
+  return true
+}
+
+/** Swaps the database file for `plain`, keeping this Mac's connections and the record of deletions. */
+function replaceDatabase(plain: Buffer, dbPath: string): void {
   const cur = getDb()
   // Preserve current secrets and the settings that go with them so nothing has to be re-entered.
   const keep = cur
@@ -162,9 +199,6 @@ export async function restoreDatabase(passphrase: string, dbPath: string): Promi
   const curSuppressed = new Set((cur.prepare('SELECT fingerprint_hash AS h FROM suppressed').all() as { h: string }[]).map((r) => r.h))
   const curUser = (cur.prepare(`SELECT value FROM settings WHERE key = 'gmail_user'`).get() as { value: string } | undefined)?.value ?? ''
 
-  // Encrypted safety copy instead of a plaintext one that later deletes would never reach.
-  writeFileSync(`${dbPath}.before-restore.etbk`, encrypt(readFileSync(dbPath), passphrase))
-  scrub(`${dbPath}.before-restore`) // plaintext copy left by older versions
   closeDatabase()
   writeFileSync(dbPath, plain)
   const db = openDatabase(dbPath)
@@ -189,5 +223,4 @@ export async function restoreDatabase(passphrase: string, dbPath: string): Promi
     const sup = db.prepare('INSERT OR IGNORE INTO suppressed (fingerprint_hash) VALUES (?)')
     for (const h of curSuppressed) sup.run(h)
   })()
-  return true
 }

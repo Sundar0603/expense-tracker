@@ -38,6 +38,14 @@ describe('parseHdfcAlert', () => {
     expect(b.vpa).toBe('zudioaunitoftrentlim.42691537@hdfcbank')
   })
 
+  it('takes the name when HDFC masks the UPI ID with asterisks', () => {
+    const text = 'HDFC BANK --> Dear Customer, Greetings from HDFC Bank! Rs.218.00 is debited from your account ending 1234 towards VPA ***********2910@okhdfcbank (Mr Asha Ravi K) on 21-11-26. UPI transaction reference no.: 528412345679.'
+    const a = parseHdfcAlert({ subject: 'You have done a UPI txn. Check details!', text, date: new Date('2026-11-21T20:11:00+05:30') })!
+    expect(a.payee).toBe('Mr Asha Ravi K')
+    expect(a.confidence).toBe('high')
+    expect(payeeFromStoredAlert(text, 'debit', '2910@okhdfcbank', 'upi')).toEqual({ payee: 'Mr Asha Ravi K', confident: true })
+  })
+
   it('repairs a payee from stored alert text', () => {
     const stored = 'HDFC BANK --> Dear Customer, Greetings from HDFC Bank! Rs.86.00 is debited from your account ending 1234 towards VPA swiggydinein@icici (Swiggy Diners) on 10-10-26. UPI transaction reference no.: 5284'
     expect(payeeFromStoredAlert(stored, 'debit', 'swiggydinein@icici', 'upi')).toEqual({ payee: 'Swiggy Diners', confident: true })

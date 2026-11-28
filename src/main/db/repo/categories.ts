@@ -1,6 +1,7 @@
 import { getDb } from '../connection'
 import { toCategory, type CategoryRow } from '../mappers'
 import type { Category, NewCategory } from '@shared/types'
+import { dropEmptyBudgets } from './budgets'
 
 export function listCategories(): Category[] {
   const rows = getDb()
@@ -68,7 +69,8 @@ export function updateCategory(id: number, patch: Partial<Omit<Category, 'id'>>)
 }
 
 export function deleteCategory(id: number): void {
-  // transactions.category_id -> NULL, rules.category_id -> NULL, budgets rows cascade (schema).
+  // transactions.category_id -> NULL, rules.category_id -> NULL, it leaves every budget (schema);
+  // a budget that covered only this category is removed.
   // An expense split across this category loses the whole split and goes back to uncategorized,
   // rather than its other categories quietly absorbing this part.
   const db = getDb()
@@ -77,5 +79,6 @@ export function deleteCategory(id: number): void {
     db.prepare(`UPDATE transactions SET category_id = NULL WHERE id IN (${split})`).run(id)
     db.prepare(`DELETE FROM category_parts WHERE txn_id IN (${split})`).run(id)
     db.prepare('DELETE FROM categories WHERE id = ?').run(id)
+    dropEmptyBudgets()
   })()
 }

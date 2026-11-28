@@ -3,6 +3,7 @@ import { formatINR } from '@shared/money'
 import { dashboardStats } from '../db/repo/stats'
 import { insightsData } from '../db/repo/insights'
 import { budgetStatuses } from '../db/repo/budgets'
+import { budgetLabel } from '@shared/budgets'
 import { listCategories } from '../db/repo/categories'
 import { listTransactions } from '../db/repo/transactions'
 import { categoryLabel } from './tools'
@@ -53,7 +54,8 @@ export function buildBriefing(month: string, privacy: AiPrivacy, opts: { rowsFro
     lines.push('')
     lines.push('## Budgets')
     for (const b of budgets) {
-      const name = b.scope === 'overall' ? 'All spending' : (cats.find((c) => c.id === b.categoryId)?.name ?? 'Category')
+      const catName = (id: number): string => cats.find((c) => c.id === id)?.name ?? 'Category'
+      const name = `${budgetLabel(b, catName)}${b.name ? ` (covers ${b.categoryIds.map(catName).join(' + ')})` : ''}`
       const remaining = b.limitPaise - b.spentPaise
       lines.push(`- ${name} (${b.period}): spent ${formatINR(b.spentPaise)} of ${formatINR(b.limitPaise)} (${b.pct}%), ${remaining >= 0 ? `${formatINR(remaining)} remaining` : `over by ${formatINR(-remaining)}`}, ${b.daysLeft} days left, safe to spend today ${formatINR(b.safeToSpendTodayPaise)}`)
     }
@@ -65,7 +67,7 @@ export function buildBriefing(month: string, privacy: AiPrivacy, opts: { rowsFro
     lines.push('')
     lines.push(`## Transactions ${from} to ${to} (${rows.length} shown, newest first)`)
     for (const r of rows) {
-      lines.push(`${r.postedAt.slice(0, 10)} | ${r.payee} | ${formatINR(r.mySharePaise ?? r.amountPaise)}${r.mySharePaise !== null ? ` (my share of a ${formatINR(r.amountPaise)} bill split with friends)` : ''} | ${categoryLabel(r, cats)}${r.note ? ` | ${r.note}` : ''}`)
+      lines.push(`${r.postedAt.slice(0, 10)} | ${r.payee} | ${formatINR(r.spendPaise)}${r.mySharePaise !== null ? ` (my share of a ${formatINR(r.amountPaise)} bill split with friends)` : ''}${r.waivedPaise > 0 ? ` (${formatINR(r.waivedPaise)} waived, got back another way${r.waiverNote ? `: ${r.waiverNote}` : ''})` : ''} | ${categoryLabel(r, cats)}${r.note ? ` | ${r.note}` : ''}`)
     }
   } else {
     lines.push('')

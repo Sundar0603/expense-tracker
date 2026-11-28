@@ -110,6 +110,7 @@ export function setSplit(txnId: number, shares: SplitShareInput[]): Transaction 
     owed += s.amountPaise
   }
   if (owed > txn.amountPaise) throw new Error("Friends' shares add up to more than the bill")
+  if (txn.amountPaise - owed < txn.waivedPaise) throw new Error('Your share would be less than the amount waived')
 
   const db = getDb()
   db.transaction(() => {

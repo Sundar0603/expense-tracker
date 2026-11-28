@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { randomBytes } from 'node:crypto'
 
 /** Ordered migrations. Index + 1 == resulting user_version. Never edit a shipped migration; append. */
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: string[] = [
   `
   CREATE TABLE accounts (
     id         INTEGER PRIMARY KEY,
@@ -166,6 +166,55 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE categories ADD COLUMN needs_note INTEGER NOT NULL DEFAULT 0;
   UPDATE categories SET needs_note = 1 WHERE name = 'Other';
+  `,
+  // v6: waive part of an expense the user got back some other way (cashback, cash from someone).
+  // The waived amount comes off what spending totals count, after any friends' shares. spend_paise
+  // is redefined, so the view that reads it is dropped and created again.
+  `
+  DROP VIEW expense_lines;
+  ALTER TABLE transactions DROP COLUMN spend_paise;
+  ALTER TABLE transactions ADD COLUMN waived_paise INTEGER NOT NULL DEFAULT 0 CHECK (waived_paise >= 0);
+  ALTER TABLE transactions ADD COLUMN waiver_note TEXT;
+  ALTER TABLE transactions ADD COLUMN spend_paise INTEGER
+    GENERATED ALWAYS AS (MAX(0, COALESCE(my_share_paise, amount_paise) - waived_paise)) VIRTUAL;
+
+  CREATE VIEW expense_lines AS
+    SELECT t.id AS txn_id, t.posted_at, t.payee,
+           COALESCE(p.category_id, t.category_id) AS category_id,
+           COALESCE(p.amount_paise, t.spend_paise) AS spend_paise
+    FROM transactions t LEFT JOIN category_parts p ON p.txn_id = t.id
+    WHERE t.kind = 'expense' AND t.direction = 'debit' AND t.category_id IS NOT NULL;
+  `,
+  // v7: a budget can cover several categories (Food + Groceries as "Eating"), with an optional name.
+  // budget_categories replaces budgets.category_id, which is left NULL from here on.
+  `
+  CREATE TABLE budget_categories (
+    budget_id   INTEGER NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    PRIMARY KEY (budget_id, category_id)
+  );
+  CREATE INDEX idx_budget_cat_category ON budget_categories(category_id);
+  ALTER TABLE budgets ADD COLUMN name TEXT;
+  INSERT INTO budget_categories (budget_id, category_id)
+    SELECT id, category_id FROM budgets WHERE scope = 'category' AND category_id IS NOT NULL;
+  UPDATE budgets SET category_id = NULL;
+  -- A category budget with no category tracks nothing (one saved while the app ran half old,
+  -- half new code lost its categories), so it goes.
+  DELETE FROM budgets WHERE scope = 'category' AND id NOT IN (SELECT budget_id FROM budget_categories);
+  `,
+  // v8: a payee renamed by hand is kept; the launch-time payee repair skips it.
+  `ALTER TABLE transactions ADD COLUMN payee_user_set INTEGER NOT NULL DEFAULT 0;`,
+  // v9: transactions before the tracking start (Settings) are dormant: kept, but no figure counts
+  // them. Moving the start earlier brings them back. No start saved means nothing is dormant.
+  `
+  DROP VIEW expense_lines;
+  CREATE VIEW expense_lines AS
+    SELECT t.id AS txn_id, t.posted_at, t.payee,
+           COALESCE(p.category_id, t.category_id) AS category_id,
+           COALESCE(p.amount_paise, t.spend_paise) AS spend_paise
+    FROM transactions t LEFT JOIN category_parts p ON p.txn_id = t.id
+    WHERE t.kind = 'expense' AND t.direction = 'debit' AND t.category_id IS NOT NULL
+      AND t.posted_at >= (SELECT IFNULL(MAX(value), '') FROM settings WHERE key = 'tracking_start');
   `
 ]
 

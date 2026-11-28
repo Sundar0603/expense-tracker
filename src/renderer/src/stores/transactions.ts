@@ -14,13 +14,18 @@ export const useTransactionsStore = defineStore('transactions', () => {
   const filter = ref<TransactionFilter>({ kind: 'expense', limit: 100, offset: 0 })
   /** Show every month instead of the shared selected month. */
   const allTime = ref(false)
+  /** A date range that overrides the month, e.g. a weekly budget's current week. `to` is exclusive. */
+  const range = ref<{ from: string; to: string } | null>(null)
 
   async function load(): Promise<void> {
     loading.value = true
     try {
       // Plain copy: reactive proxies cannot be structured-cloned across IPC.
       const f = { ...filter.value }
-      if (!allTime.value) {
+      if (range.value) {
+        f.from = range.value.from
+        f.to = range.value.to
+      } else if (!allTime.value) {
         f.from = `${selectedMonth.value}-01`
         f.to = `${shiftMonth(selectedMonth.value, 1)}-01`
       }
@@ -59,10 +64,20 @@ export const useTransactionsStore = defineStore('transactions', () => {
     await Promise.all([load(), useBudgetsStore().load(), useFriendsStore().load()])
     return t
   }
+  async function setMyShare(id: number, mySharePaise: number | null): Promise<Transaction> {
+    const t = await window.api.splits.setMyShare(id, mySharePaise)
+    await Promise.all([load(), useBudgetsStore().load(), useFriendsStore().load()])
+    return t
+  }
   async function setCategorySplit(id: number, parts: CategoryPart[]): Promise<Transaction> {
     const t = await window.api.categorySplits.set(id, parts)
     await Promise.all([load(), useBudgetsStore().load()])
     return t
   }
-  return { items, total, loading, filter, allTime, load, create, update, remove, setSplit, setCategorySplit }
+  async function setWaiver(id: number, waivedPaise: number, note: string | null): Promise<Transaction> {
+    const t = await window.api.txn.setWaiver(id, waivedPaise, note)
+    await Promise.all([load(), useBudgetsStore().load()])
+    return t
+  }
+  return { items, total, loading, filter, allTime, range, load, create, update, remove, setSplit, setMyShare, setCategorySplit, setWaiver }
 })

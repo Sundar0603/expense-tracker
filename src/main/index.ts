@@ -2,10 +2,12 @@ import { app, shell, BrowserWindow } from 'electron'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
-import { openDatabase, closeDatabase } from './db/connection'
+import { openDatabase, closeDatabase, isDatabaseOpen } from './db/connection'
 import { registerIpc } from './ipc'
 import { installDevHooks } from './dev-hooks'
 import { repairEmailPayees } from './sync/repair'
+import { pinTrackingStart } from './core/tracking-start'
+import { startAutoBackup, stopAutoBackup } from './backup/auto'
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -17,7 +19,7 @@ function createWindow(): void {
     title: 'Expense Tracker',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 18 },
-    backgroundColor: '#111318',
+    backgroundColor: '#0c0e14',
     webPreferences: {
       preload: fileURLToPath(new URL('../preload/index.cjs', import.meta.url)),
       sandbox: true,
@@ -50,8 +52,10 @@ app.whenReady().then(() => {
 
   const dbPath = join(app.getPath('userData'), 'expenses.sqlite')
   openDatabase(dbPath)
+  pinTrackingStart()
   repairEmailPayees()
   registerIpc({ dbPath })
+  startAutoBackup()
 
   createWindow()
   app.on('activate', () => {
@@ -59,10 +63,19 @@ app.whenReady().then(() => {
   })
 })
 
+/** Stops the backup timer and closes the database. Runs once. */
+let closed = false
+function shutDown(): void {
+  if (closed) return
+  closed = true
+  stopAutoBackup()
+  if (isDatabaseOpen()) closeDatabase()
+}
+
 app.on('window-all-closed', () => {
   // Mac convention would keep the app alive; for a personal finance app we quit and close the DB.
-  closeDatabase()
+  shutDown()
   app.quit()
 })
 
-app.on('before-quit', () => closeDatabase())
+app.on('before-quit', () => shutDown())

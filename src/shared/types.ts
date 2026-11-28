@@ -35,10 +35,18 @@ export interface Transaction {
   createdAt: string
   /** Set when the bill was split with friends: the user's own part, which is what spending totals count. */
   mySharePaise: number | null
+  /** Part of the expense the user got back some other way (cashback, cash in hand); 0 when none. */
+  waivedPaise: number
+  /** Why it was waived, e.g. "Cashback". */
+  waiverNote: string | null
+  /** What spending totals count: the user's share less anything waived. */
+  spendPaise: number
   /** On settlements, the friend paying back. */
   friendId: number | null
   /** Set when the expense is split across categories; the parts add up to what the user spent. Empty otherwise. */
   categoryParts: CategoryPart[]
+  /** Only when listed for a budget: what this adds to the budget, and its total up to and including this one. */
+  budgetShare?: { countedPaise: number; runningPaise: number }
 }
 
 export interface CategoryPart {
@@ -86,8 +94,12 @@ export interface TransactionFilter {
   categoryId?: number | null
   /** Only transactions that have a category. */
   categorized?: boolean
+  /** Only the expenses this budget adds up (its categories, or all spending). */
+  budgetId?: number
   kind?: TxnKind | 'all'
   search?: string
+  /** date: newest first (the default); amount: largest first. */
+  sort?: 'date' | 'amount'
   source?: Source
   needsReview?: boolean
   limit?: number
@@ -125,8 +137,11 @@ export type BudgetPeriod = 'weekly' | 'monthly'
 
 export interface Budget {
   id: number
+  /** category: the budget covers the categories in categoryIds (one or more). */
   scope: 'overall' | 'category'
-  categoryId: number | null
+  categoryIds: number[]
+  /** Optional name for the budget, e.g. "Eating out" for Food + Groceries. */
+  name: string | null
   period: BudgetPeriod
   /** 0 = Sunday … 6 = Saturday; only used for weekly budgets */
   weekStart: number
@@ -174,7 +189,10 @@ export interface DashboardStats {
   daily: DailyTotal[]
   monthly: MonthlyTotal[]
   topPayees: { payee: string; totalPaise: number; count: number }[]
+  /** Transactions this month waiting for review. */
   needsReviewCount: number
+  /** Waiting for review in other months. */
+  needsReviewElsewhereCount: number
   /** Expenses this month that are left out of every figure until they get a category. */
   uncategorized: UncategorizedTotal
 }
@@ -322,8 +340,41 @@ export interface MonthlyCategoryTotal {
   totalPaise: number
 }
 
+/** Payments of a size, e.g. under ₹100. */
+export interface SizeBand {
+  label: string
+  count: number
+  totalPaise: number
+}
+
+/** Everyday payments (below the big-payment line) in a part of the day. */
+export interface TimeSlot {
+  slot: 'morning' | 'afternoon' | 'evening' | 'late night'
+  /** Shown as e.g. "5am–11am". */
+  hours: string
+  count: number
+  totalPaise: number
+}
+
 export interface InsightsData {
   month: string
+  /** Categorized spending this month, and last month up to the same day (the whole month for a past month). */
+  spentPaise: number
+  previousSamePointPaise: number
+  /** Last month's running total, one entry per day of that month. */
+  previousCumulative: number[]
+  /** Last month's expenses still without a category, left out of every comparison with it. */
+  previousUncategorized: UncategorizedTotal
+  /** Payments at or above this count as big, e.g. rent or a phone. */
+  bigThresholdPaise: number
+  bigCount: number
+  bigPaise: number
+  /** Days of this month gone so far (all of them for a past month), for the everyday daily rate. */
+  daysElapsed: number
+  sizeBands: SizeBand[]
+  timeOfDay: TimeSlot[]
+  /** Payees paid more than once this month, most visits first. */
+  regularPayees: { payee: string; count: number; totalPaise: number }[]
   comparison: CategoryComparison[]
   weekdays: WeekdayTotal[]
   cumulative: { day: string; cumulativePaise: number }[]
@@ -337,6 +388,55 @@ export interface InsightsData {
   largest: { payee: string; amountPaise: number; postedAt: string; category: string }[]
   /** Expenses this month that are left out of every figure until they get a category. */
   uncategorized: UncategorizedTotal
+}
+
+// ---------- Category trends ----------
+export interface CategoryMonth {
+  /** YYYY-MM */
+  month: string
+  totalPaise: number
+  count: number
+}
+
+/** One category over every tracked month. */
+export interface CategoryTrend {
+  categoryId: number
+  name: string
+  icon: string
+  color: string
+  /** Every month from the first tracked one to this one, months with nothing spent included. */
+  months: CategoryMonth[]
+  /** Since tracking began. */
+  totalPaise: number
+  count: number
+  /** This calendar year. */
+  yearPaise: number
+  /** The month in progress. */
+  currentPaise: number
+  averagePaise: number
+  /** The months the average is over; just the month in progress while it is the only one. */
+  averageMonths: string[]
+  averageIsPartial: boolean
+}
+
+export interface CategoryTrends {
+  firstMonth: string
+  currentMonth: string
+  /** Categories with any spending, most spent first. */
+  categories: CategoryTrend[]
+  /** Everything spent since the first month, categorized or not. */
+  allPaise: number
+  uncategorizedPaise: number
+}
+
+export interface CategoryDetail extends CategoryTrend {
+  firstMonth: string
+  currentMonth: string
+  /** Share of all spending since tracking began, 0–100. */
+  sharePct: number
+  biggest: { payee: string; amountPaise: number; postedAt: string } | null
+  topPayees: { payee: string; totalPaise: number; count: number }[]
+  recent: { txnId: number; payee: string; postedAt: string; amountPaise: number }[]
 }
 
 export interface Friend {
@@ -373,4 +473,31 @@ export interface FriendActivity {
   amountPaise: number
   /** Full bill amount, for shares. */
   billPaise: number | null
+}
+
+/** A copy of the database in the backup folder. */
+export interface BackupFile {
+  name: string
+  path: string
+  /** When it was taken (ISO). */
+  at: string
+  sizeBytes: number
+  /** e.g. "before-restore"; null for a regular copy. */
+  note: string | null
+}
+
+export interface BackupStatus {
+  /** The folder backups go to. */
+  dir: string
+  /** False when the folder can't be written, e.g. its drive isn't connected. */
+  available: boolean
+  /** When the last copy was written, and when the data was last checked for changes. */
+  lastAt: string | null
+  /** When the next weekly copy is due. */
+  nextAt: string | null
+  checkedAt: string | null
+  lastError: string | null
+  /** Newest first, including any taken in the fallback folder. */
+  files: BackupFile[]
+  totalBytes: number
 }

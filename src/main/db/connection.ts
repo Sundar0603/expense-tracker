@@ -21,6 +21,10 @@ export function getDb(): Database.Database {
   return db
 }
 
+export function isDatabaseOpen(): boolean {
+  return db !== null
+}
+
 export function closeDatabase(): void {
   db?.close()
   db = null

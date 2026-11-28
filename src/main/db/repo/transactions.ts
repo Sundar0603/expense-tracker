@@ -7,9 +7,11 @@ import { listRules } from './rules'
 import { getSetting } from './settings'
 import { friendBalance, friendForVpa, learnVpa } from './friends'
 import type { NewTransaction, Transaction, TransactionFilter, TransactionPatch } from '@shared/types'
+import { formatINR } from '@shared/money'
 
 const COLS = `id, account_id, posted_at, amount_paise, direction, payee, vpa, narration, ref_no, channel,
-  source, fingerprint, category_id, note, kind, needs_review, email_uid, created_at, my_share_paise, friend_id`
+  source, fingerprint, category_id, note, kind, needs_review, email_uid, created_at, my_share_paise, friend_id,
+  waived_paise, waiver_note, spend_paise`
 
 function buildWhere(f: TransactionFilter): { sql: string; params: unknown[] } {
   const clauses: string[] = []
@@ -31,6 +33,15 @@ function buildWhere(f: TransactionFilter): { sql: string; params: unknown[] } {
     }
   }
   if (f.categorized) clauses.push('category_id IS NOT NULL')
+  if (f.budgetId !== undefined) {
+    // Exactly the lines budgetStatuses adds up: categorized expenses, and for a category budget only
+    // those in its categories. A split expense is in when one of its parts is.
+    clauses.push(
+      `id IN (SELECT txn_id FROM expense_lines WHERE (SELECT scope FROM budgets WHERE id = ?) = 'overall'
+         OR category_id IN (SELECT category_id FROM budget_categories WHERE budget_id = ?))`
+    )
+    params.push(f.budgetId, f.budgetId)
+  }
   if (f.kind && f.kind !== 'all') {
     clauses.push('kind = ?')
     params.push(f.kind)
@@ -56,9 +67,36 @@ export function listTransactions(f: TransactionFilter): Transaction[] {
   const limit = Math.min(f.limit ?? 200, 1000)
   const offset = f.offset ?? 0
   const rows = getDb()
-    .prepare(`SELECT ${COLS} FROM transactions ${sql} ORDER BY posted_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .prepare(`SELECT ${COLS} FROM transactions ${sql} ORDER BY ${f.sort === 'amount' ? 'spend_paise DESC, ' : ''}posted_at DESC, id DESC LIMIT ? OFFSET ?`)
     .all(...params, limit, offset) as TxnRow[]
-  return withParts(rows.map(toTransaction))
+  const txns = withParts(rows.map(toTransaction))
+  if (f.budgetId !== undefined) withBudgetShares(txns, f.budgetId, sql, params)
+  return txns
+}
+
+/**
+ * For a budget's list: what each transaction adds to the budget (a split expense only its parts in
+ * the budget's categories) and the running total, oldest first, over every matching row, not just
+ * this page, so the newest row's total is what the budget card shows.
+ */
+function withBudgetShares(txns: Transaction[], budgetId: number, where: string, params: unknown[]): void {
+  if (!txns.length) return
+  const rows = getDb()
+    .prepare(
+      `SELECT id, counted, running FROM (
+         SELECT t.id, b.counted, SUM(b.counted) OVER (ORDER BY t.posted_at, t.id) AS running
+         FROM transactions t JOIN (
+           SELECT txn_id, SUM(spend_paise) AS counted FROM expense_lines
+           WHERE (SELECT scope FROM budgets WHERE id = ?) = 'overall'
+              OR category_id IN (SELECT category_id FROM budget_categories WHERE budget_id = ?)
+           GROUP BY txn_id
+         ) b ON b.txn_id = t.id
+         ${where}
+       ) WHERE id IN (${txns.map(() => '?').join(',')})`
+    )
+    .all(budgetId, budgetId, ...params, ...txns.map((t) => t.id)) as { id: number; counted: number; running: number }[]
+  const byId = new Map(txns.map((t) => [t.id, t]))
+  for (const r of rows) byId.get(r.id)!.budgetShare = { countedPaise: r.counted, runningPaise: r.running }
 }
 
 /** Fill in categoryParts for transactions split across categories. */
@@ -232,6 +270,8 @@ export function updateTransaction(id: number, patch: TransactionPatch): Transact
   if ((patch.categoryId !== undefined && patch.categoryId !== before.categoryId) || (patch.kind !== undefined && patch.kind !== before.kind)) {
     sets.push('user_set = 1')
   }
+  // A renamed payee must survive the launch-time repair that re-derives payees from alert text.
+  if (patch.payee !== undefined && patch.payee !== before.payee) sets.push('payee_user_set = 1')
 
   const kind = patch.kind ?? before.kind
   const direction = patch.direction ?? before.direction
@@ -262,6 +302,15 @@ export function updateTransaction(id: number, patch: TransactionPatch): Transact
     sets.push('my_share_paise = ?')
     params.push(patch.amountPaise - owed)
   }
+  // A waiver only applies to an expense the user paid, and can't be more than their share.
+  if (before.waivedPaise > 0) {
+    if (kind !== 'expense' || direction !== 'debit') {
+      sets.push('waived_paise = 0', 'waiver_note = NULL')
+    } else if (patch.amountPaise !== undefined) {
+      const owed = before.mySharePaise === null ? 0 : before.amountPaise - before.mySharePaise
+      if (patch.amountPaise - owed < before.waivedPaise) throw new Error('The waived amount is more than the new amount')
+    }
+  }
 
   const db = getDb()
   db.transaction(() => {
@@ -274,6 +323,53 @@ export function updateTransaction(id: number, patch: TransactionPatch): Transact
     if (kind === 'settlement' && friendId !== null && before.vpa) learnVpa(friendId, before.vpa)
   })()
   return getTransaction(id)!
+}
+
+/**
+ * Split a bill with friends by recording only the user's own share: that is what spending totals
+ * count. Who the others were isn't tracked. null removes the split.
+ */
+export function setMyShare(txnId: number, mySharePaise: number | null): Transaction {
+  const txn = getTransaction(txnId)
+  if (!txn) throw new Error(`Transaction ${txnId} not found`)
+  const db = getDb()
+  if (mySharePaise !== null) {
+    if (!(txn.kind === 'expense' && txn.direction === 'debit')) throw new Error('Only expenses you paid can be split')
+    if (!Number.isInteger(mySharePaise) || mySharePaise <= 0) throw new Error('Your share must be more than zero')
+    if (mySharePaise > txn.amountPaise) throw new Error(`Your share can be at most the bill, ${formatINR(txn.amountPaise)}`)
+    if (mySharePaise < txn.waivedPaise) throw new Error('Your share would be less than the amount waived')
+  }
+  db.transaction(() => {
+    // Friends' shares from older splits no longer match; the split is just the user's share now.
+    db.prepare('DELETE FROM split_shares WHERE txn_id = ?').run(txnId)
+    // Splitting is a hand decision that this is the user's expense, so rules leave it alone.
+    if (mySharePaise !== null) db.prepare('UPDATE transactions SET my_share_paise = ?, user_set = 1 WHERE id = ?').run(mySharePaise, txnId)
+    else db.prepare('UPDATE transactions SET my_share_paise = NULL WHERE id = ?').run(txnId)
+    dropStaleParts(txnId)
+  })()
+  return getTransaction(txnId)!
+}
+
+/**
+ * Waive part of an expense the user got back some other way (cashback, cash from someone). It comes
+ * off what spending totals count, so it can be at most the user's share. 0 removes the waiver.
+ */
+export function setWaiver(txnId: number, waivedPaise: number, note: string | null): Transaction {
+  const txn = getTransaction(txnId)
+  if (!txn) throw new Error(`Transaction ${txnId} not found`)
+  if (!Number.isInteger(waivedPaise) || waivedPaise < 0) throw new Error('The waived amount must be zero or more')
+  const db = getDb()
+  if (waivedPaise === 0) {
+    db.prepare('UPDATE transactions SET waived_paise = 0, waiver_note = NULL WHERE id = ?').run(txnId)
+  } else {
+    if (!(txn.kind === 'expense' && txn.direction === 'debit')) throw new Error('Only expenses you paid can have an amount waived')
+    const share = txn.mySharePaise ?? txn.amountPaise
+    if (waivedPaise > share) throw new Error(`You can waive at most ${formatINR(share)}${txn.mySharePaise !== null ? ', your share' : ''}`)
+    db.prepare('UPDATE transactions SET waived_paise = ?, waiver_note = ? WHERE id = ?').run(waivedPaise, note?.trim() || null, txnId)
+  }
+  // Category parts must add up to the new spend; if they don't, they go.
+  dropStaleParts(txnId)
+  return getTransaction(txnId)!
 }
 
 /**

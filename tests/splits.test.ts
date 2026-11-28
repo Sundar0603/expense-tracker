@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { closeDatabase, openDatabase } from '../src/main/core-db'
-import { deleteTransaction, insertTransaction, reapplyRules, updateTransaction } from '../src/main/db/repo/transactions'
+import { deleteTransaction, insertTransaction, reapplyRules, setMyShare, setWaiver, updateTransaction } from '../src/main/db/repo/transactions'
 import { deleteFriend, ensureFriend, friendActivity, getSplit, listFriends, setSplit } from '../src/main/db/repo/friends'
 import { dashboardStats } from '../src/main/db/repo/stats'
 import { insightsData } from '../src/main/db/repo/insights'
@@ -110,5 +110,38 @@ describe('split bills', () => {
     expect(() => deleteFriend(ensureFriend('Priya'))).toThrow('Remove those first')
     deleteFriend(ensureFriend('Kiran'))
     expect(listFriends().map((f) => f.name)).toEqual(['Arun', 'Priya'])
+  })
+})
+
+describe('split by my share only', () => {
+  it('counts only the share the user enters', () => {
+    const bill = add({ amountPaise: 10000, direction: 'debit', payee: 'Dusky Waffles', postedAt: '2026-10-05T21:00:00' })
+    expect(dashboardStats('2026-10').monthTotalPaise).toBe(10000)
+    const t = setMyShare(bill.id, 5000)
+    expect(t.mySharePaise).toBe(5000)
+    expect(t.spendPaise).toBe(5000)
+    expect(getSplit(bill.id)).toEqual([])
+    expect(dashboardStats('2026-10').monthTotalPaise).toBe(5000)
+    expect(setMyShare(bill.id, null).mySharePaise).toBeNull()
+    expect(dashboardStats('2026-10').monthTotalPaise).toBe(10000)
+  })
+
+  it('rejects shares that do not fit the bill', () => {
+    const bill = add({ amountPaise: 10000, direction: 'debit', payee: 'Cafe', postedAt: '2026-10-06T10:00:00' })
+    expect(() => setMyShare(bill.id, 0)).toThrow('more than zero')
+    expect(() => setMyShare(bill.id, 10001)).toThrow('at most the bill')
+    setWaiver(bill.id, 4000, null)
+    expect(() => setMyShare(bill.id, 3000)).toThrow('less than the amount waived')
+    const credit = add({ amountPaise: 500, direction: 'credit', payee: 'Refund', postedAt: '2026-10-06T11:00:00' })
+    expect(() => setMyShare(credit.id, 100)).toThrow('Only expenses')
+  })
+
+  it('replaces friends shares from an older split', () => {
+    const bill = add({ amountPaise: 60000, direction: 'debit', payee: 'Movie', postedAt: '2026-10-07T19:00:00' })
+    setSplit(bill.id, [{ friendName: 'Meena', amountPaise: 30000 }])
+    expect(balance('Meena')).toBe(30000)
+    expect(setMyShare(bill.id, 20000).mySharePaise).toBe(20000)
+    expect(getSplit(bill.id)).toEqual([])
+    expect(balance('Meena')).toBe(0)
   })
 })

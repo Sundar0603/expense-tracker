@@ -7,8 +7,12 @@ import { useTransactionsStore } from '../stores/transactions'
 import { useBudgetsStore } from '../stores/budgets'
 import { guard, useToast } from '../composables/useToast'
 import { selectedMonth as month } from '../composables/useMonth'
+import { useTracking } from '../composables/useTracking'
 import MonthPicker from '../components/MonthPicker.vue'
 import Modal from '../components/Modal.vue'
+
+/** The monthly review starts at the first tracked month; earlier ones are dormant. */
+const { startMonth } = useTracking()
 
 const toast = useToast()
 const categories = useCategoriesStore()
@@ -196,7 +200,7 @@ async function acceptSuggestion(s: CategorySuggestion, asRule: boolean): Promise
         <div class="row between">
           <h2 style="margin: 0">Monthly review</h2>
           <div class="row">
-            <MonthPicker v-model="month" />
+            <MonthPicker v-model="month" :min="startMonth" />
             <button class="primary sm" :disabled="summarizing || !active" @click="summarize">{{ summarizing ? 'Writing…' : 'Write review' }}</button>
           </div>
         </div>

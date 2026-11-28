@@ -1,0 +1,17 @@
+node_modules
+dist
+out
+*.log
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+# never commit real bank data
+docs/samples/*.eml
+docs/samples/*.pdf
+docs/samples/*.xls
+docs/samples/*.xlsx
+docs/samples/*.csv
+!docs/samples/README.md
+# automatic backups of the real database
+backup/

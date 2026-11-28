@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { Api } from '@shared/api'
 import { listAccounts } from '../db/repo/accounts'
 import {
@@ -9,6 +9,8 @@ import {
   listTransactions,
   payeeSuggestions,
   reapplyRules,
+  setMyShare,
+  setWaiver,
   updateTransaction
 } from '../db/repo/transactions'
 import { createCategory, deleteCategory, listCategories, updateCategory } from '../db/repo/categories'
@@ -18,10 +20,12 @@ import { deleteFriend, ensureFriend, friendActivity, getSplit, listFriends, rena
 import { budgetStatuses, createBudget, deleteBudget, listBudgets, updateBudget } from '../db/repo/budgets'
 import { dashboardStats } from '../db/repo/stats'
 import { insightsData } from '../db/repo/insights'
+import { categoryDetail, categoryTrends } from '../db/repo/category-trends'
 import { deleteProfile, getAiSettings, saveProfile, setActive, setPrivacy } from '../ai/profiles'
 import { testProfile } from '../ai/providers'
 import { askQuestion, suggestCategories, summarizeMonth } from '../ai'
-import { backupDatabase, exportCsv, restoreDatabase } from '../backup'
+import { backupDatabase, exportCsv, restoreDatabase, restoreFromBackup } from '../backup'
+import { backupStatus, chosenDir, runBackup } from '../backup/auto'
 import { getAllSettings, getSetting, setSetting } from '../db/repo/settings'
 import { cancelGoogleSignIn, clearGmail, configureGmail, gmailStatus, signInWithGoogle, testGmail, trashMessage } from '../mail/gmail'
 import { runSync } from '../sync'
@@ -54,6 +58,7 @@ export function registerIpc(ctx: { dbPath: string }): void {
         return out.txn
       },
       update: async (id, patch) => updateTransaction(id, patch),
+      setWaiver: async (id, waivedPaise, note) => setWaiver(id, waivedPaise, note),
       delete: async (id) => {
         const { emailUid } = deleteTransaction(id)
         if (emailUid && getSetting('trash_email_on_delete') === '1') {
@@ -86,7 +91,8 @@ export function registerIpc(ctx: { dbPath: string }): void {
     },
     splits: {
       get: async (txnId) => getSplit(txnId),
-      set: async (txnId, shares) => setSplit(txnId, shares)
+      set: async (txnId, shares) => setSplit(txnId, shares),
+      setMyShare: async (txnId, mySharePaise) => setMyShare(txnId, mySharePaise)
     },
     categorySplits: {
       set: async (txnId, parts) => setCategorySplit(txnId, parts)
@@ -100,7 +106,9 @@ export function registerIpc(ctx: { dbPath: string }): void {
     },
     stats: {
       dashboard: async (month) => dashboardStats(month),
-      insights: async (month) => insightsData(month)
+      insights: async (month) => insightsData(month),
+      categoryTrends: async () => categoryTrends(),
+      categoryDetail: async (categoryId) => categoryDetail(categoryId)
     },
     ai: {
       getSettings: async () => getAiSettings(),
@@ -124,6 +132,30 @@ export function registerIpc(ctx: { dbPath: string }): void {
       exportCsv: async () => exportCsv(),
       backup: async (passphrase) => backupDatabase(passphrase),
       restore: async (passphrase) => restoreDatabase(passphrase, ctx.dbPath),
+      backupStatus: async () => backupStatus(),
+      backupNow: async () => {
+        runBackup({ force: true })
+        return backupStatus()
+      },
+      chooseBackupDir: async () => {
+        const res = await dialog.showOpenDialog({
+          title: 'Choose where backups go',
+          defaultPath: chosenDir(),
+          buttonLabel: 'Use this folder',
+          properties: ['openDirectory', 'createDirectory']
+        })
+        if (!res.canceled && res.filePaths[0]) {
+          setSetting('backup_dir', res.filePaths[0])
+          runBackup({ force: true })
+        }
+        return backupStatus()
+      },
+      showBackups: async () => {
+        const s = backupStatus()
+        const err = await shell.openPath(s.available ? s.dir : (s.files[0] ? s.files[0].path.replace(/\/[^/]+$/, '') : s.dir))
+        if (err) throw new Error(err)
+      },
+      restoreBackup: async (path) => restoreFromBackup(path, ctx.dbPath),
       setOpenAtLogin: async (enabled) => {
         app.setLoginItemSettings({ openAtLogin: enabled })
         return app.getLoginItemSettings().openAtLogin

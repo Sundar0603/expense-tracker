@@ -5,7 +5,7 @@ import { formatINR } from '@shared/money'
 
 /**
  * Split an expense across categories. The parts must add up to what the user spent (their share
- * when the bill is split with friends). The largest part becomes the transaction's category.
+ * when the bill is split with friends, less anything waived). The largest part becomes the transaction's category.
  * An empty list removes the split and leaves that category on the whole amount.
  */
 export function setCategorySplit(txnId: number, parts: CategoryPart[]): Transaction {
@@ -29,7 +29,7 @@ export function setCategorySplit(txnId: number, parts: CategoryPart[]): Transact
     total += p.amountPaise
   }
   requireNote([...seen], txn.note)
-  const spend = txn.mySharePaise ?? txn.amountPaise
+  const spend = txn.spendPaise
   if (total !== spend) throw new Error(`The parts add up to ${formatINR(total)}, not ${formatINR(spend)}`)
 
   const main = parts.reduce((a, b) => (b.amountPaise > a.amountPaise ? b : a))

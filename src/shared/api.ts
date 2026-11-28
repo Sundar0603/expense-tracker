@@ -6,12 +6,14 @@ import type {
   AiProfile,
   AiSettings,
   AiTestResult,
-  CategoryPart,
-  CategorySuggestion,
-  InsightsData,
+  BackupStatus,
   Budget,
   BudgetStatus,
   Category,
+  CategoryDetail,
+  CategoryPart,
+  CategorySuggestion,
+  CategoryTrends,
   DashboardStats,
   Friend,
   FriendActivity,
@@ -19,6 +21,7 @@ import type {
   ImportCommitResult,
   ImportPreview,
   ImportPreviewRow,
+  InsightsData,
   NewCategory,
   NewTransaction,
   Rule,
@@ -50,6 +53,8 @@ export interface Api {
     /** Traceless delete. */
     delete(id: number): Promise<void>
     payeeSuggestions(prefix: string): Promise<string[]>
+    /** Waive part of an expense the user got back another way; 0 removes the waiver. */
+    setWaiver(id: number, waivedPaise: number, note: string | null): Promise<Transaction>
   }
   categories: {
     list(): Promise<Category[]>
@@ -81,6 +86,8 @@ export interface Api {
     get(txnId: number): Promise<SplitShare[]>
     /** Replace the friends' shares of an expense; an empty list removes the split. */
     set(txnId: number, shares: SplitShareInput[]): Promise<Transaction>
+    /** Split a bill by recording only the user's own share; null removes the split. */
+    setMyShare(txnId: number, mySharePaise: number | null): Promise<Transaction>
   }
   categorySplits: {
     /** Split an expense across categories; the parts must add up to what the user spent. An empty list removes the split. */
@@ -97,6 +104,9 @@ export interface Api {
     /** month: YYYY-MM */
     dashboard(month: string): Promise<DashboardStats>
     insights(month: string): Promise<InsightsData>
+    /** Every category across the tracked months: totals and monthly averages. */
+    categoryTrends(): Promise<CategoryTrends>
+    categoryDetail(categoryId: number): Promise<CategoryDetail>
   }
   ai: {
     getSettings(): Promise<AiSettings>
@@ -121,6 +131,15 @@ export interface Api {
     backup(passphrase: string): Promise<string | null>
     /** Replaces the database after confirmation; the app reloads data afterwards. */
     restore(passphrase: string): Promise<boolean>
+    /** Automatic backups: where they go, when the last one ran, and the copies kept. */
+    backupStatus(): Promise<BackupStatus>
+    /** Takes a copy now, even if nothing changed. */
+    backupNow(): Promise<BackupStatus>
+    /** Folder picker for the backup folder; the status is unchanged when cancelled. */
+    chooseBackupDir(): Promise<BackupStatus>
+    showBackups(): Promise<void>
+    /** Replaces the database with one of the listed backups after a confirmation dialog. */
+    restoreBackup(path: string): Promise<boolean>
     setOpenAtLogin(enabled: boolean): Promise<boolean>
     getOpenAtLogin(): Promise<boolean>
   }
@@ -149,17 +168,17 @@ export interface Api {
 export const API_GROUPS: { [G in keyof Api]: (keyof Api[G])[] } = {
   app: ['info'],
   accounts: ['list'],
-  txn: ['list', 'count', 'get', 'create', 'update', 'delete', 'payeeSuggestions'],
+  txn: ['list', 'count', 'get', 'create', 'update', 'delete', 'payeeSuggestions', 'setWaiver'],
   categories: ['list', 'create', 'update', 'delete'],
   rules: ['list', 'create', 'update', 'delete', 'preview', 'applyAll'],
   friends: ['list', 'ensure', 'rename', 'delete', 'activity'],
-  splits: ['get', 'set'],
+  splits: ['get', 'set', 'setMyShare'],
   categorySplits: ['set'],
   budgets: ['list', 'create', 'update', 'delete', 'status'],
-  stats: ['dashboard', 'insights'],
+  stats: ['dashboard', 'insights', 'categoryTrends', 'categoryDetail'],
   ai: ['getSettings', 'saveProfile', 'deleteProfile', 'setActive', 'setPrivacy', 'test', 'summarize', 'ask', 'suggestCategories'],
   settings: ['getAll', 'set'],
-  data: ['exportCsv', 'backup', 'restore', 'setOpenAtLogin', 'getOpenAtLogin'],
+  data: ['exportCsv', 'backup', 'restore', 'backupStatus', 'backupNow', 'chooseBackupDir', 'showBackups', 'restoreBackup', 'setOpenAtLogin', 'getOpenAtLogin'],
   gmail: ['status', 'configure', 'signInWithGoogle', 'cancelSignIn', 'test', 'clear'],
   import: ['pickFile', 'preview', 'commit'],
   sync: ['run', 'checkBudgets']

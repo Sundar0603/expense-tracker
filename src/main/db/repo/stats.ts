@@ -1,5 +1,6 @@
 import dayjs from 'dayjs'
 import { getDb } from '../connection'
+import { activeSql } from '../../core/tracking-start'
 import type { DashboardStats, UncategorizedTotal } from '@shared/types'
 
 // Every figure reads expense_lines (schema v4): categorized expenses only, the user's share of a
@@ -48,7 +49,14 @@ export function dashboardStats(month: string): DashboardStats {
     )
     .all(s, e) as DashboardStats['topPayees']
 
-  const needsReviewCount = (db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE needs_review = 1').get() as { n: number }).n
+  // Like every other figure here, for the month shown; the rest are counted apart so they aren't forgotten.
+  const review = db
+    .prepare(
+      `SELECT IFNULL(SUM(posted_at >= ? AND posted_at < ?), 0) AS month, COUNT(*) AS total FROM transactions WHERE needs_review = 1 AND ${activeSql()}`
+    )
+    .get(s, e) as { month: number; total: number }
+  const needsReviewCount = review.month
+  const needsReviewElsewhereCount = review.total - review.month
 
   return {
     monthTotalPaise: cur.s,
@@ -59,6 +67,7 @@ export function dashboardStats(month: string): DashboardStats {
     monthly,
     topPayees,
     needsReviewCount,
+    needsReviewElsewhereCount,
     uncategorized: uncategorizedExpenses(s, e)
   }
 }
@@ -68,7 +77,7 @@ export function uncategorizedExpenses(from: string, to: string): UncategorizedTo
   return getDb()
     .prepare(
       `SELECT COUNT(*) AS count, IFNULL(SUM(spend_paise), 0) AS totalPaise FROM transactions
-       WHERE kind = 'expense' AND direction = 'debit' AND category_id IS NULL AND posted_at >= ? AND posted_at < ?`
+       WHERE kind = 'expense' AND direction = 'debit' AND category_id IS NULL AND posted_at >= ? AND posted_at < ? AND ${activeSql()}`
     )
     .get(from, to) as UncategorizedTotal
 }

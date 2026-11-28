@@ -17,7 +17,8 @@
     "test:watch": "vitest",
     "rebuild": "electron-rebuild -f -w better-sqlite3",
     "postinstall": "electron-rebuild -f -w better-sqlite3",
-    "package": "electron-vite build && electron-builder --mac --dir"
+    "package": "electron-vite build && electron-builder --mac --dir",
+    "install-app": "bash scripts/install-app.sh"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.78",

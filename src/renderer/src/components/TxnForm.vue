@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import type { Account, CategoryPart, Channel, NewTransaction, SplitShareInput, Transaction, TransactionPatch, TxnKind } from '@shared/types'
+import type { Account, CategoryPart, Channel, NewTransaction, Transaction, TransactionPatch, TxnKind } from '@shared/types'
 import { formatINR, parseRupees } from '@shared/money'
 import { useCategoriesStore } from '../stores/categories'
 import { useFriendsStore } from '../stores/friends'
@@ -10,10 +10,11 @@ import dayjs from 'dayjs'
 const props = defineProps<{ existing?: Transaction | null; saving?: boolean }>()
 const emit = defineEmits<{
   /**
-   * split: the friends' shares to store; parts: the category split. Each is empty to remove one
-   * and left out when there was none and is none.
+   * myShare: the user's share of a bill split with friends, null to remove the split, left out
+   * when it hasn't changed. parts: the category split, empty to remove it and left out when there
+   * was none and is none. waiver: the amount waived, 0 to remove it, left out the same way.
    */
-  save: [payload: { create?: NewTransaction; patch?: TransactionPatch; split?: SplitShareInput[]; parts?: CategoryPart[] }]
+  save: [payload: { create?: NewTransaction; patch?: TransactionPatch; myShare?: number | null; parts?: CategoryPart[]; waiver?: { amountPaise: number; note: string | null } }]
   cancel: []
 }>()
 
@@ -33,13 +34,29 @@ const channel = ref<Channel>('cash')
 const suggestions = ref<string[]>([])
 /** Settlements: who paid the user back. */
 const friendName = ref('')
+/** Splitting a bill with friends: only the user's share is recorded, worked out one of three ways. */
 const splitOn = ref(false)
 const wasSplit = ref(false)
-const shares = ref<{ name: string; amount: string }[]>([])
+type SplitMode = 'equal' | 'amount' | 'parts'
+const splitMode = ref<SplitMode>('equal')
+const splitModes: { value: SplitMode; label: string }[] = [
+  { value: 'equal', label: 'Equally' },
+  { value: 'amount', label: 'My amount' },
+  { value: 'parts', label: 'By parts' }
+]
+const people = ref('2')
+const myAmount = ref('')
+const myParts = ref('1')
+const totalParts = ref('2')
 /** Splitting the user's spend across categories. */
 const partsOn = ref(false)
 const wasPartsSplit = ref(false)
 const parts = ref<{ categoryId: number | null; amount: string }[]>([])
+/** Part of the expense the user got back another way (cashback, cash from someone). */
+const waiveOn = ref(false)
+const wasWaived = ref(false)
+const waived = ref('')
+const waiverNote = ref('')
 
 onMounted(async () => {
   accounts.value = await window.api.accounts.list()
@@ -60,12 +77,19 @@ onMounted(async () => {
       friendName.value = friends.name(t.friendId)
     }
     if (t.mySharePaise != null) {
-      shares.value = (await window.api.splits.get(t.id)).map((s) => ({ name: s.friendName, amount: (s.amountPaise / 100).toFixed(2) }))
+      // How the share was worked out isn't kept, so editing shows it as an amount.
+      splitMode.value = 'amount'
+      myAmount.value = (t.mySharePaise / 100).toFixed(2)
       splitOn.value = wasSplit.value = true
     }
     if (t.categoryParts.length) {
       parts.value = t.categoryParts.map((p) => ({ categoryId: p.categoryId, amount: (p.amountPaise / 100).toFixed(2) }))
       partsOn.value = wasPartsSplit.value = true
+    }
+    if (t.waivedPaise > 0) {
+      waived.value = (t.waivedPaise / 100).toFixed(2)
+      waiverNote.value = t.waiverNote ?? ''
+      waiveOn.value = wasWaived.value = true
     }
   } else {
     const cash = accounts.value.find((a) => a.bank === 'CASH')
@@ -81,9 +105,6 @@ watch(payee, async (v) => {
   suggestions.value = (await window.api.txn.payeeSuggestions(v.trim())).filter((s) => s !== v)
 })
 
-watch(splitOn, (on) => {
-  if (on && !shares.value.length) shares.value.push({ name: '', amount: '' })
-})
 watch(partsOn, (on) => {
   if (on && !parts.value.length) parts.value.push({ categoryId: categoryId.value, amount: '' }, { categoryId: null, amount: '' })
 })
@@ -96,25 +117,56 @@ const isCredit = computed(() => (isManualSource.value ? incoming.value : props.e
 const canSettle = computed(() => isManualSource.value || props.existing!.direction === 'credit')
 const canSplit = computed(() => kind.value === 'expense' && !isCredit.value)
 
-const owedPaise = computed(() => shares.value.reduce((n, s) => n + (parseRupees(s.amount) ?? 0), 0))
-const mySharePaise = computed(() => (amountPaise.value ?? 0) - owedPaise.value)
-const splitError = computed(() => {
-  if (!canSplit.value || !splitOn.value) return null
-  if (!shares.value.length) return 'Add at least one friend'
-  const seen = new Set<string>()
-  for (const s of shares.value) {
-    const key = s.name.trim().toLowerCase()
-    if (!key) return "Enter each friend's name"
-    if (seen.has(key)) return `${s.name.trim()} is listed twice`
-    seen.add(key)
-    const p = parseRupees(s.amount)
-    if (p === null || p <= 0) return `Enter ${s.name.trim()}'s share`
+/** A positive number, or null. Parts may be fractional (1.5 of 4). */
+function positive(v: string): number | null {
+  const n = Number(v.trim())
+  return v.trim() && Number.isFinite(n) && n > 0 ? n : null
+}
+const splitCalc = computed<{ share: number | null; error: string | null }>(() => {
+  const bill = amountPaise.value ?? 0
+  if (splitMode.value === 'equal') {
+    const n = positive(people.value)
+    if (n === null || !Number.isInteger(n) || n < 2) return { share: null, error: 'Enter how many people, you included (2 or more)' }
+    // Everyone pays the same; the leftover paise stay with the user.
+    return { share: bill - Math.floor(bill / n) * (n - 1), error: null }
   }
-  if (mySharePaise.value < 0) return "Friends' shares are more than the bill"
+  if (splitMode.value === 'amount') {
+    const p = parseRupees(myAmount.value)
+    if (p === null || p <= 0) return { share: null, error: 'Enter your share' }
+    if (p > bill) return { share: null, error: `More than the bill, ${formatINR(bill)}` }
+    return { share: p, error: null }
+  }
+  const mine = positive(myParts.value)
+  const total = positive(totalParts.value)
+  if (mine === null || total === null) return { share: null, error: 'Enter your parts and the total parts' }
+  if (mine > total) return { share: null, error: 'Your parts are more than the total' }
+  return { share: Math.round((bill * mine) / total), error: null }
+})
+const mySharePaise = computed(() => splitCalc.value.share ?? 0)
+const splitError = computed(() => (canSplit.value && splitOn.value ? splitCalc.value.error : null))
+/** Your share as people read it, e.g. "1 of 3 people" or "2 of 4 parts". */
+const splitDetail = computed(() => {
+  if (splitMode.value === 'equal') return `1 of ${people.value.trim()} people`
+  if (splitMode.value === 'parts') return `${myParts.value.trim()} of ${totalParts.value.trim()} parts`
   return null
 })
-/** What the category parts must add up to: the user's share when friends paid part of it. */
-const spendPaise = computed(() => (canSplit.value && splitOn.value ? mySharePaise.value : (amountPaise.value ?? 0)))
+/** The user's part of the bill: their share when friends paid part of it. */
+const sharePaise = computed(() => (canSplit.value && splitOn.value ? mySharePaise.value : (amountPaise.value ?? 0)))
+const shareLabel = computed(() => (canSplit.value && splitOn.value ? 'your share' : 'the amount'))
+const waivedPaise = computed(() => (canSplit.value && waiveOn.value ? (parseRupees(waived.value) ?? 0) : 0))
+const waiveError = computed(() => {
+  if (!canSplit.value || !waiveOn.value) return null
+  const p = parseRupees(waived.value)
+  if (p === null || p <= 0) return 'Enter the amount to waive'
+  if (p > sharePaise.value) return `More than ${shareLabel.value}, ${formatINR(sharePaise.value)}`
+  return null
+})
+/** What spending totals count, and what the category parts must add up to. */
+const spendPaise = computed(() => Math.max(0, sharePaise.value - waivedPaise.value))
+const spendLabel = computed(() => (waivedPaise.value > 0 ? 'what is left after the waiver' : shareLabel.value))
+function waiveAll(): void {
+  waived.value = (sharePaise.value / 100).toFixed(2)
+}
 const assignedPaise = computed(() => parts.value.reduce((n, p) => n + (parseRupees(p.amount) ?? 0), 0))
 const leftPaise = computed(() => spendPaise.value - assignedPaise.value)
 const partsError = computed(() => {
@@ -129,7 +181,7 @@ const partsError = computed(() => {
     if (v === null || v <= 0) return `Enter the amount for ${categories.name(p.categoryId)}`
   }
   if (leftPaise.value > 0) return `${formatINR(leftPaise.value)} left to assign`
-  if (leftPaise.value < 0) return `${formatINR(-leftPaise.value)} more than ${splitOn.value ? 'your share' : 'the amount'}`
+  if (leftPaise.value < 0) return `${formatINR(-leftPaise.value)} more than ${spendLabel.value}`
   return null
 })
 /** Put whatever is left into the first part without an amount, else the last part. */
@@ -157,17 +209,12 @@ const valid = computed(
     amountPaise.value > 0 &&
     payee.value.trim().length > 0 &&
     !splitError.value &&
+    !waiveError.value &&
     !partsError.value &&
     (!noteCategory.value || note.value.trim().length > 0) &&
     (kind.value !== 'settlement' || friendName.value.trim().length > 0)
 )
 
-/** Everyone, the user included, pays the same; the leftover paise stay with the user. */
-function splitEqually(): void {
-  if (!amountPaise.value || !shares.value.length) return
-  const each = Math.floor(amountPaise.value / (shares.value.length + 1))
-  for (const s of shares.value) s.amount = (each / 100).toFixed(2)
-}
 
 async function submit(): Promise<void> {
   if (!valid.value || props.saving) return
@@ -177,17 +224,21 @@ async function submit(): Promise<void> {
     if (id === undefined) return
     friendId = id
   }
-  const split: SplitShareInput[] | undefined =
-    canSplit.value && splitOn.value
-      ? shares.value.map((s) => ({ friendName: s.name.trim(), amountPaise: parseRupees(s.amount)! }))
-      : wasSplit.value
-        ? []
-        : undefined
+  // Left out when nothing changed, so an older split keeps the friends' shares it was saved with.
+  const unchanged = props.existing?.mySharePaise === mySharePaise.value && props.existing.amountPaise === amountPaise.value
+  const myShare: number | null | undefined =
+    canSplit.value && splitOn.value ? (unchanged ? undefined : mySharePaise.value) : wasSplit.value ? null : undefined
   const categoryParts: CategoryPart[] | undefined =
     canSplit.value && partsOn.value
       ? parts.value.map((p) => ({ categoryId: p.categoryId!, amountPaise: parseRupees(p.amount)! }))
       : wasPartsSplit.value
         ? []
+        : undefined
+  const waiver =
+    canSplit.value && waiveOn.value
+      ? { amountPaise: parseRupees(waived.value)!, note: waiverNote.value.trim() || null }
+      : wasWaived.value
+        ? { amountPaise: 0, note: null }
         : undefined
   const postedAt = `${date.value}T${time.value || '00:00'}:00`
   const direction = incoming.value ? 'credit' : 'debit'
@@ -212,7 +263,7 @@ async function submit(): Promise<void> {
       patch.accountId = accountId.value
       patch.direction = direction
     }
-    emit('save', { patch, split, parts: categoryParts })
+    emit('save', { patch, myShare, parts: categoryParts, waiver })
     return
   }
   emit('save', {
@@ -229,8 +280,9 @@ async function submit(): Promise<void> {
       note: note.value.trim() || null,
       friendId
     },
-    split,
-    parts: categoryParts
+    myShare,
+    parts: categoryParts,
+    waiver
   })
 }
 </script>
@@ -306,21 +358,57 @@ async function submit(): Promise<void> {
       </label>
       <div v-if="canSplit" class="full split-box">
         <label class="row" style="gap: 8px; font-size: 13px">
-          <input v-model="splitOn" type="checkbox" /> I paid for friends too (split this bill)
+          <input v-model="splitOn" type="checkbox" /> Split with friends
         </label>
         <template v-if="splitOn">
-          <div v-for="(s, i) in shares" :key="i" class="row" style="gap: 8px; margin-top: 8px">
-            <input v-model="s.name" placeholder="Friend's name" list="friend-names" style="flex: 1" />
-            <input v-model="s.amount" inputmode="decimal" placeholder="Their share ₹" style="width: 130px" />
-            <button type="button" class="ghost sm" title="Remove" @click="shares.splice(i, 1)">✕</button>
+          <div class="row" style="gap: 6px; margin-top: 8px">
+            <button v-for="m in splitModes" :key="m.value" type="button" class="sm" :class="{ primary: splitMode === m.value }" @click="splitMode = m.value">
+              {{ m.label }}
+            </button>
+          </div>
+          <div class="row" style="gap: 8px; margin-top: 8px; font-size: 13px">
+            <template v-if="splitMode === 'equal'">
+              Split between
+              <input v-model="people" inputmode="numeric" style="width: 64px" aria-label="Number of people" />
+              people, you included
+            </template>
+            <template v-else-if="splitMode === 'amount'">
+              My share ₹
+              <input v-model="myAmount" inputmode="decimal" placeholder="0.00" style="width: 130px" aria-label="My share" />
+            </template>
+            <template v-else>
+              I take
+              <input v-model="myParts" inputmode="decimal" style="width: 64px" aria-label="My parts" />
+              of
+              <input v-model="totalParts" inputmode="decimal" style="width: 64px" aria-label="Total parts" />
+              parts
+            </template>
           </div>
           <div class="row" style="gap: 8px; margin-top: 8px">
-            <button type="button" class="sm" @click="shares.push({ name: '', amount: '' })">+ Friend</button>
-            <button type="button" class="sm" :disabled="!amountPaise || !shares.length" @click="splitEqually">Split equally</button>
-            <span class="spacer" />
-            <span class="small" :class="splitError ? 'danger-text' : ''">{{ splitError ?? `Your share: ${formatINR(mySharePaise)}` }}</span>
+            <span class="small" :class="splitError ? 'danger-text' : 'ok-text'">
+              {{ splitError ?? `Your share: ${formatINR(mySharePaise)}${splitDetail ? ` (${splitDetail})` : ''} of ${formatINR(amountPaise ?? 0)}` }}
+            </span>
           </div>
-          <p class="small muted" style="margin: 8px 0 0">Only your share counts as spending. The rest is what your friends owe you.</p>
+          <p class="small muted" style="margin: 8px 0 0">Only your share counts as spending. The rest isn't tracked.</p>
+        </template>
+      </div>
+      <div v-if="canSplit" class="full split-box">
+        <label class="row" style="gap: 8px; font-size: 13px">
+          <input v-model="waiveOn" type="checkbox" /> Waive part of this (I got money back another way)
+        </label>
+        <template v-if="waiveOn">
+          <div class="row" style="gap: 8px; margin-top: 8px">
+            <input v-model="waived" inputmode="decimal" placeholder="Waive ₹" style="width: 130px" />
+            <input v-model="waiverNote" placeholder="Why? e.g. Cashback, cash from Arun" style="flex: 1" />
+            <button type="button" class="sm" :disabled="!sharePaise" @click="waiveAll">All of it</button>
+          </div>
+          <div class="row" style="gap: 8px; margin-top: 8px">
+            <span class="spacer" />
+            <span class="small" :class="waiveError ? 'danger-text' : ''">{{ waiveError ?? `Counts as spending: ${formatINR(spendPaise)}` }}</span>
+          </div>
+          <p class="small muted" style="margin: 8px 0 0">
+            The waived amount comes off {{ shareLabel }} in your spending totals and budgets. The transaction itself stays as the bank reported it.
+          </p>
         </template>
       </div>
       <div v-if="canSplit" class="full split-box">
@@ -343,7 +431,7 @@ async function submit(): Promise<void> {
             <span class="small" :class="partsError ? 'danger-text' : 'ok-text'">{{ partsError ?? `Adds up to ${formatINR(spendPaise)}` }}</span>
           </div>
           <p class="small muted" style="margin: 8px 0 0">
-            Each part counts under its own category. Together they must add up to {{ splitOn ? 'your share' : 'the amount' }}, {{ formatINR(spendPaise) }}.
+            Each part counts under its own category. Together they must add up to {{ spendLabel }}, {{ formatINR(spendPaise) }}.
           </p>
         </template>
       </div>

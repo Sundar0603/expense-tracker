@@ -1,10 +1,69 @@
 import dayjs from 'dayjs'
 import { getDb } from '../connection'
+import { activeSql, savedTrackingStart } from '../../core/tracking-start'
 import { listBudgets } from './budgets'
 import { uncategorizedExpenses } from './stats'
-import type { InsightsData, MonthlyTotal } from '@shared/types'
+import type { InsightsData, MonthlyTotal, SizeBand, TimeSlot } from '@shared/types'
 
 // Spending figures read expense_lines (schema v4); see stats.ts.
+
+/** A payment this size or more is a big one (rent, a phone, a hospital bill), not everyday spending. */
+export const BIG_PAYMENT_PAISE = 200000
+
+const SIZE_BANDS: { label: string; below: number }[] = [
+  { label: 'Under ₹100', below: 10000 },
+  { label: '₹100–500', below: 50000 },
+  { label: '₹500–2,000', below: BIG_PAYMENT_PAISE },
+  { label: '₹2,000+', below: Infinity }
+]
+
+const TIME_SLOTS: { slot: TimeSlot['slot']; hours: string; from: number; to: number }[] = [
+  { slot: 'morning', hours: '5am–11am', from: 5, to: 11 },
+  { slot: 'afternoon', hours: '11am–4pm', from: 11, to: 16 },
+  { slot: 'evening', hours: '4pm–9pm', from: 16, to: 21 },
+  { slot: 'late night', hours: '9pm–5am', from: 21, to: 29 }
+]
+
+/**
+ * Whole expenses (a split one adds up its parts): how many there are of each size, and when in the
+ * day the everyday ones happen. Big payments are left out of the time of day, where one rent
+ * payment would drown out everything else.
+ */
+function paymentShape(s: string, e: string): Pick<InsightsData, 'sizeBands' | 'timeOfDay' | 'bigCount' | 'bigPaise'> {
+  const payments = getDb()
+    .prepare(
+      `SELECT SUM(spend_paise) AS paise, CAST(substr(MIN(posted_at), 12, 2) AS INTEGER) AS hour
+       FROM expense_lines WHERE posted_at >= ? AND posted_at < ? GROUP BY txn_id`
+    )
+    .all(s, e) as { paise: number; hour: number }[]
+  const sizeBands: SizeBand[] = SIZE_BANDS.map((b) => ({ label: b.label, count: 0, totalPaise: 0 }))
+  const timeOfDay: TimeSlot[] = TIME_SLOTS.map((t) => ({ slot: t.slot, hours: t.hours, count: 0, totalPaise: 0 }))
+  let bigCount = 0
+  let bigPaise = 0
+  for (const p of payments) {
+    const band = sizeBands[SIZE_BANDS.findIndex((b) => p.paise < b.below)]!
+    band.count++
+    band.totalPaise += p.paise
+    if (p.paise >= BIG_PAYMENT_PAISE) {
+      bigCount++
+      bigPaise += p.paise
+      continue
+    }
+    const hour = p.hour < 5 ? p.hour + 24 : p.hour
+    const slot = timeOfDay[TIME_SLOTS.findIndex((t) => hour >= t.from && hour < t.to)]!
+    slot.count++
+    slot.totalPaise += p.paise
+  }
+  return { sizeBands, timeOfDay, bigCount, bigPaise }
+}
+
+/** Day of the month tracking began, 1 when it began before the month, past the end when after it. */
+function trackedFromDay(start: dayjs.Dayjs, end: dayjs.Dayjs): number {
+  const from = savedTrackingStart()
+  if (!from || from <= start.format('YYYY-MM-DD')) return 1
+  if (from >= end.format('YYYY-MM-DD')) return end.diff(start, 'day') + 1
+  return dayjs(from).date()
+}
 
 export function insightsData(month: string): InsightsData {
   const db = getDb()
@@ -50,6 +109,32 @@ export function insightsData(month: string): InsightsData {
     cumulative.push({ day, cumulativePaise: running })
   }
 
+  // Last month day by day, so this month can be read against it at the same point.
+  const prevDaily = new Map(
+    (db
+      .prepare(`SELECT substr(posted_at, 1, 10) AS day, SUM(spend_paise) AS t FROM expense_lines WHERE posted_at >= ? AND posted_at < ? GROUP BY day`)
+      .all(prevS, s) as { day: string; t: number }[]).map((d) => [d.day, d.t])
+  )
+  const prevStart = start.subtract(1, 'month')
+  const previousCumulative: number[] = []
+  let prevRunning = 0
+  for (let d = 1; d <= prevStart.daysInMonth(); d++) {
+    prevRunning += prevDaily.get(prevStart.date(d).format('YYYY-MM-DD')) ?? 0
+    previousCumulative.push(prevRunning)
+  }
+  const isCurrent = month === dayjs().format('YYYY-MM')
+  const previousSamePointPaise = isCurrent
+    ? (previousCumulative[Math.min(lastDay, previousCumulative.length) - 1] ?? 0)
+    : prevRunning
+
+  const regularPayees = db
+    .prepare(
+      `SELECT payee, COUNT(DISTINCT txn_id) AS count, SUM(spend_paise) AS totalPaise FROM expense_lines
+       WHERE posted_at >= ? AND posted_at < ? GROUP BY upper(payee) HAVING count > 1
+       ORDER BY count DESC, totalPaise DESC LIMIT 8`
+    )
+    .all(s, e) as InsightsData['regularPayees']
+
   const twelveStart = end.subtract(12, 'month').format('YYYY-MM-DD')
   const monthlyByCategory = db
     .prepare(
@@ -64,7 +149,7 @@ export function insightsData(month: string): InsightsData {
 
   const overall = listBudgets().find((b) => b.scope === 'overall' && b.period === 'monthly')
   // One direction per kind: a transfer out and the same money coming back is not ₹2x moved.
-  const sumKind = db.prepare(`SELECT IFNULL(SUM(amount_paise), 0) AS t FROM transactions WHERE kind = ? AND direction = ? AND posted_at >= ? AND posted_at < ?`)
+  const sumKind = db.prepare(`SELECT IFNULL(SUM(amount_paise), 0) AS t FROM transactions WHERE kind = ? AND direction = ? AND posted_at >= ? AND posted_at < ? AND ${activeSql()}`)
   const incomePaise = (sumKind.get('income', 'credit', s, e) as { t: number }).t
   const transferPaise = (sumKind.get('transfer', 'debit', s, e) as { t: number }).t
   const ignoredPaise = (sumKind.get('ignored', 'debit', s, e) as { t: number }).t
@@ -80,6 +165,15 @@ export function insightsData(month: string): InsightsData {
 
   return {
     month,
+    spentPaise: running,
+    previousSamePointPaise,
+    previousCumulative,
+    previousUncategorized: uncategorizedExpenses(prevS, s),
+    bigThresholdPaise: BIG_PAYMENT_PAISE,
+    // Days before the tracking start don't count: tracking that began on the 15th has had 14 days by the 28th.
+    daysElapsed: Math.max(0, lastDay - trackedFromDay(start, end) + 1),
+    ...paymentShape(s, e),
+    regularPayees,
     comparison: catRows,
     weekdays,
     cumulative,

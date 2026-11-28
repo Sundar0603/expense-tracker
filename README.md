@@ -29,6 +29,7 @@ npm run dev          # hot-reloading dev build
 npm test             # vitest: parsers, rules, periods, database
 npm run typecheck
 npm run package      # unsigned .app in dist/mac-arm64/
+npm run install-app  # package, then replace /Applications/Expense Tracker.app (the Dock icon)
 ```
 
 Useful env vars while developing: `ET_USER_DATA=<dir>` points the app at a scratch data

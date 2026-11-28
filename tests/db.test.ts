@@ -82,6 +82,22 @@ describe('database', () => {
     expect(getTransaction(id)).toMatchObject({ kind: 'transfer', categoryId: groceries!.id })
   })
 
+  it('payee repair fixes masked-VPA rows but keeps a payee the user renamed', async () => {
+    const { insertTransaction, updateTransaction, getTransaction } = await import('../src/main/db/repo/transactions')
+    const { repairEmailPayees } = await import('../src/main/sync/repair')
+    const alert = (name: string, ref: string): string =>
+      `HDFC BANK --> Dear Customer, Greetings from HDFC Bank! Rs.218.00 is debited from your account ending 1234 towards VPA ***********2910@okhdfcbank (${name}) on 21-11-26. UPI transaction reference no.: ${ref}.`
+    const base = { accountId: 1, amountPaise: 21800, direction: 'debit' as const, channel: 'upi' as const, source: 'email' as const, vpa: '2910@okhdfcbank' }
+    const a = insertTransaction({ ...base, postedAt: '2026-11-21T20:11:00', payee: '2910', narration: alert('Asha Ravi', 'R901'), refNo: 'R901' })
+    const b = insertTransaction({ ...base, postedAt: '2026-11-21T20:12:00', payee: '2910', narration: alert('Kumar Stores', 'R902'), refNo: 'R902' })
+    const idA = a.status === 'inserted' ? a.txn.id : -1
+    const idB = b.status === 'inserted' ? b.txn.id : -1
+    updateTransaction(idB, { payee: 'Kumar (tea shop)' })
+    repairEmailPayees()
+    expect(getTransaction(idA)!.payee).toBe('Asha Ravi')
+    expect(getTransaction(idB)!.payee).toBe('Kumar (tea shop)')
+  })
+
   it('deletes without trace and blocks re-import', async () => {
     const { insertTransaction, deleteTransaction, listTransactions } = await import('../src/main/db/repo/transactions')
     const secret = 'VERYSECRETPAYEEXYZ'
@@ -117,7 +133,7 @@ describe('database', () => {
       accountId: 1, postedAt: '2026-10-08T09:00:00', amountPaise: 90000, direction: 'debit',
       payee: 'Petrol Pump', narration: 'UPI-HP', refNo: '700001', channel: 'upi', source: 'email', categoryId: 4, kind: 'expense'
     })
-    createBudget({ scope: 'category', categoryId: 4, period: 'monthly', weekStart: 1, limitPaise: 100000, warnPct: 80 })
+    createBudget({ scope: 'category', categoryIds: [4], name: null, period: 'monthly', weekStart: 1, limitPaise: 100000, warnPct: 80 })
     const [s] = budgetStatuses(today)
     expect(s?.spentPaise).toBe(90000)
     expect(s?.pct).toBe(90)

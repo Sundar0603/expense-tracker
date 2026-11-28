@@ -22,6 +22,9 @@ export interface TxnRow {
   created_at: string
   my_share_paise: number | null
   friend_id: number | null
+  waived_paise: number
+  waiver_note: string | null
+  spend_paise: number
 }
 
 export function toTransaction(r: TxnRow): Transaction {
@@ -46,6 +49,9 @@ export function toTransaction(r: TxnRow): Transaction {
     createdAt: r.created_at,
     mySharePaise: r.my_share_paise,
     friendId: r.friend_id,
+    waivedPaise: r.waived_paise,
+    waiverNote: r.waiver_note,
+    spendPaise: r.spend_paise,
     categoryParts: []
   }
 }
@@ -88,17 +94,18 @@ export function toRule(r: RuleRow): Rule {
 export interface BudgetRow {
   id: number
   scope: Budget['scope']
-  category_id: number | null
+  name: string | null
   period: Budget['period']
   week_start: number
   limit_paise: number
   warn_pct: number
 }
-export function toBudget(r: BudgetRow): Budget {
+export function toBudget(r: BudgetRow, categoryIds: number[]): Budget {
   return {
     id: r.id,
     scope: r.scope,
-    categoryId: r.category_id,
+    categoryIds,
+    name: r.name,
     period: r.period,
     weekStart: r.week_start,
     limitPaise: r.limit_paise,

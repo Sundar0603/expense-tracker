@@ -7,6 +7,7 @@ import { resolveModel, probeToolSupport } from './providers'
 import { makeTools, systemPrompt } from './tools'
 import { buildBriefing } from './briefing'
 import { getDb } from '../db/connection'
+import { activeSql } from '../core/tracking-start'
 import { listCategories } from '../db/repo/categories'
 import type { AiAnswer, AiChatMessage, CategorySuggestion } from '@shared/types'
 
@@ -118,7 +119,7 @@ export async function suggestCategories(): Promise<CategorySuggestion[]> {
   const rows = getDb()
     .prepare(
       `SELECT payee, COUNT(*) AS n, SUM(amount_paise) AS t FROM transactions
-       WHERE kind = 'expense' AND category_id IS NULL GROUP BY payee ORDER BY n DESC, t DESC LIMIT 60`
+       WHERE kind = 'expense' AND category_id IS NULL AND ${activeSql()} GROUP BY payee ORDER BY n DESC, t DESC LIMIT 60`
     )
     .all() as { payee: string; n: number; t: number }[]
   if (rows.length === 0) return []

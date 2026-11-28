@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StickyHeader from '../components/StickyHeader.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import type { Rule, RuleAction, RuleField, RuleMatch } from '@shared/types'
 import { useCategoriesStore } from '../stores/categories'
@@ -125,14 +126,16 @@ const fieldLabel: Record<RuleField, string> = { payee: 'Payee', vpa: 'UPI ID', n
 
 <template>
   <div>
-    <div class="row between" style="margin-bottom: 16px">
-      <h1 style="margin: 0">Rules</h1>
-      <div class="row">
-        <button :disabled="applying" @click="applyAll">Re-apply rules</button>
-        <button class="primary" @click="openCreate">+ New rule</button>
+    <StickyHeader>
+      <div class="row between">
+        <h1 style="margin: 0">Rules</h1>
+        <div class="row">
+          <button :disabled="applying" @click="applyAll">Re-apply rules</button>
+          <button class="primary" @click="openCreate">+ New rule</button>
+        </div>
       </div>
-    </div>
-    <p class="small muted" style="margin: -8px 0 14px">
+    </StickyHeader>
+    <p class="small muted" style="margin: 0 0 14px">
       Rules run on every imported transaction, top to bottom by priority (lower number first). The first match wins.
       Use <em>Ignore</em> for things that aren't expenses (investments, Zerodha), <em>Mark as transfer</em> for moving your own money,
       and <em>Categorize</em> to auto-assign a category.

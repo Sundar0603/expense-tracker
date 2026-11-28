@@ -1,15 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import StickyHeader from '../components/StickyHeader.vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import type { Category, CategoryPart, SplitShareInput, Transaction, TxnKind } from '@shared/types'
+import type { Category, CategoryPart, Transaction, TxnKind } from '@shared/types'
 import { formatINR } from '@shared/money'
 import { useTransactionsStore } from '../stores/transactions'
 import { useBudgetsStore } from '../stores/budgets'
 import { useCategoriesStore } from '../stores/categories'
 import { useFriendsStore } from '../stores/friends'
 import { guard, useToast } from '../composables/useToast'
-import { fmtDateTime, monthLabel } from '../composables/useDates'
+import dayjs from 'dayjs'
+import { budgetLabel, budgetState } from '@shared/budgets'
+import { fmtDateTime, fmtShort, monthLabel } from '../composables/useDates'
 import { selectedMonth } from '../composables/useMonth'
+import { useTracking } from '../composables/useTracking'
+import Icon from '../components/Icon.vue'
 import MonthPicker from '../components/MonthPicker.vue'
 import Modal from '../components/Modal.vue'
 import TxnForm from '../components/TxnForm.vue'
@@ -20,6 +25,7 @@ const categories = useCategoriesStore()
 const friends = useFriendsStore()
 const toast = useToast()
 const route = useRoute()
+const budgets = useBudgetsStore()
 
 const showAdd = ref(false)
 const editing = ref<Transaction | null>(null)
@@ -27,6 +33,22 @@ const saving = ref(false)
 const confirmDelete = ref<Transaction | null>(null)
 // The filter lives in the store and survives navigation; keep the box in step with it.
 const search = ref(store.filter.search ?? '')
+const searchInput = ref<HTMLInputElement | null>(null)
+/** ⌘F jumps to search, ⌘N adds an expense. Not while a dialog is open. */
+function onShortcut(e: KeyboardEvent): void {
+  if (!e.metaKey || e.shiftKey || e.altKey || document.querySelector('.modal')) return
+  const key = e.key.toLowerCase()
+  if (key === 'f') {
+    e.preventDefault()
+    searchInput.value?.focus()
+    searchInput.value?.select()
+  } else if (key === 'n') {
+    e.preventDefault()
+    showAdd.value = true
+  }
+}
+onMounted(() => window.addEventListener('keydown', onShortcut))
+onBeforeUnmount(() => window.removeEventListener('keydown', onShortcut))
 /** After recategorizing a bank transaction, offer to make it a rule. */
 const ruleOffer = ref<{ txn: Transaction; categoryId: number } | null>(null)
 const ruleField = ref<'payee' | 'vpa'>('payee')
@@ -46,21 +68,43 @@ const paybackFriend = computed(() => {
   return name ? (friends.items.find((f) => f.name.toLowerCase() === name) ?? null) : null
 })
 
-onMounted(() => {
-  const review = route.query['review'] === '1'
+onMounted(async () => {
+  const reviewAll = route.query['review'] === 'all'
+  const review = route.query['review'] === '1' || reviewAll
   const category = route.query['category']
-  if (review || typeof category === 'string') {
-    // A deep link (dashboard card) asks for exactly that view, not whatever filter was left behind.
-    store.filter = { kind: 'all', limit: store.filter.limit ?? 100, offset: 0 }
+  const budgetId = Number(route.query['budget'])
+  const sort = route.query['sort'] === 'amount' ? 'amount' : undefined
+  // Fresh statuses: the budget dropdown lists them and a budget's period moves with the date.
+  await budgets.load()
+  if (budgetId) {
+    // From a budget card: exactly that budget's view, not whatever filter was left behind.
+    store.filter = { kind: 'expense', limit: store.filter.limit ?? 100, offset: 0 }
     search.value = ''
-    // The review count on the dashboard covers every month; category totals cover the month it shows.
-    store.allTime = review
+    applyBudget(budgetId)
+  } else if (store.filter.budgetId !== undefined) {
+    // A budget picked earlier: follow it into its current period, or drop it if it was deleted.
+    applyBudget(store.filter.budgetId)
+  } else if (review || typeof category === 'string' || sort) {
+    // A deep link (dashboard card) asks for exactly that view, not whatever filter was left behind.
+    store.filter = { kind: review || typeof category === 'string' ? 'all' : 'expense', limit: store.filter.limit ?? 100, offset: 0, sort }
+    search.value = ''
+    // Dashboard figures cover the month it shows, so the link opens that month; "see all" (or a
+    // category's page) opens every month.
+    store.allTime = reviewAll || route.query['all'] === '1'
+    store.range = null
     if (review) store.filter.needsReview = true
     if (typeof category === 'string') store.filter.categoryId = category === 'null' ? null : Number(category)
   }
   void store.load()
   void friends.load()
 })
+
+/** Newest first, or largest first to see the big ones. */
+function setSort(sort: 'date' | 'amount'): void {
+  store.filter.sort = sort === 'amount' ? 'amount' : undefined
+  store.filter.offset = 0
+  void store.load()
+}
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 watch(search, (v) => {
@@ -72,15 +116,55 @@ watch(search, (v) => {
   }, 250)
 })
 
+const { isDormant, isDormantMonth, startLabel } = useTracking()
+/** Transactions listed here that are before tracking began, for the note above the list. */
+const dormantShown = computed(() => store.items.filter((t) => isDormant(t.postedAt)).length)
 const month = computed<string | null>({
   get: () => (store.allTime ? null : selectedMonth.value),
   set: (m) => {
     store.allTime = m === null
+    store.range = null
     if (m !== null) selectedMonth.value = m
     store.filter.offset = 0
     void store.load()
   }
 })
+
+/** The budget whose expenses are listed (picked here or opened from its card). */
+const listedBudget = computed(() => budgets.statuses.find((s) => s.id === store.filter.budgetId) ?? null)
+/** Colour a running total like the budget card, so the row where it crossed into warn or over stands out. */
+function runningClass(runningPaise: number): string {
+  if (!listedBudget.value) return ''
+  const state = budgetState(runningPaise, listedBudget.value)
+  return state === 'over' ? 'danger-text' : state === 'warn' ? 'warn-text' : ''
+}
+/** store.range.to is exclusive; show the last day inside it. */
+const rangeLabel = computed(() =>
+  store.range ? `${fmtShort(store.range.from)} – ${fmtShort(dayjs(store.range.to).subtract(1, 'day').format('YYYY-MM-DD'))}` : ''
+)
+/**
+ * List only the expenses a budget adds up, over its current period (a week need not fit a month).
+ * Null, or a budget that no longer exists, goes back to browsing by month. Does not load.
+ */
+function applyBudget(id: number | null): void {
+  const b = id === null ? undefined : budgets.statuses.find((s) => s.id === id)
+  store.filter.offset = 0
+  if (!b) {
+    store.filter.budgetId = undefined
+    store.range = null
+    return
+  }
+  store.filter.budgetId = b.id
+  // Budgets count expenses only; any other type would list nothing.
+  store.filter.kind = 'expense'
+  store.allTime = false
+  store.range = { from: b.periodStart, to: b.periodEnd }
+}
+function setBudget(e: Event): void {
+  const v = (e.target as HTMLSelectElement).value
+  applyBudget(v === '' ? null : Number(v))
+  void store.load()
+}
 
 function setKind(k: TxnKind | 'all'): void {
   store.filter.kind = k
@@ -122,8 +206,10 @@ const pageInfo = computed(() => {
 type SavePayload = {
   create?: Parameters<typeof store.create>[0]
   patch?: Parameters<typeof store.update>[1]
-  split?: SplitShareInput[]
+  /** The user's share of a bill split with friends; null removes the split. */
+  myShare?: number | null
   parts?: CategoryPart[]
+  waiver?: { amountPaise: number; note: string | null }
 }
 
 async function onSave(payload: SavePayload): Promise<void> {
@@ -137,10 +223,11 @@ async function onSave(payload: SavePayload): Promise<void> {
 }
 
 async function saveTxn(payload: SavePayload): Promise<void> {
-  const { split, parts } = payload
+  const { myShare, parts, waiver } = payload
   if (payload.create) {
     const created = await guard(() => store.create(payload.create!), 'Could not add')
-    if (created && split?.length) await guard(() => store.setSplit(created.id, split), 'Added, but the split was not saved')
+    if (created && myShare) await guard(() => store.setMyShare(created.id, myShare), 'Added, but the split was not saved')
+    if (created && waiver?.amountPaise) await guard(() => store.setWaiver(created.id, waiver.amountPaise, waiver.note), 'Added, but the waiver was not saved')
     if (created && parts?.length) await guard(() => store.setCategorySplit(created.id, parts), 'Added, but the category split was not saved')
     if (created) {
       showAdd.value = false
@@ -149,10 +236,14 @@ async function saveTxn(payload: SavePayload): Promise<void> {
   } else if (payload.patch && editing.value) {
     const before = editing.value
     const ok = await guard(async () => {
-      // A new amount is checked against the friends' shares, so drop the old shares before changing both.
-      if (split && payload.patch!.amountPaise !== undefined && before.mySharePaise != null) await store.setSplit(before.id, [])
+      const resplit = myShare !== undefined
+      // A new amount is checked against the old share, so drop the old split before changing both.
+      // The waiver can't be more than the user's share, so it goes too while the amount or split changes.
+      if (waiver && before.waivedPaise > 0 && (resplit || payload.patch!.amountPaise !== undefined)) await store.setWaiver(before.id, 0, null)
+      if (resplit && payload.patch!.amountPaise !== undefined && before.mySharePaise != null) await store.setMyShare(before.id, null)
       let t = await store.update(before.id, payload.patch!)
-      if (split) t = await store.setSplit(before.id, split)
+      if (resplit) t = await store.setMyShare(before.id, myShare)
+      if (waiver) t = await store.setWaiver(before.id, waiver.amountPaise, waiver.note)
       // Last: the parts must add up to the user's share, which the steps above may have changed.
       if (parts) t = await store.setCategorySplit(before.id, parts)
       return t
@@ -260,35 +351,65 @@ const channelLabel: Record<Transaction['channel'], string> = {
 
 <template>
   <div>
-    <div class="row between" style="margin-bottom: 16px">
-      <h1 style="margin: 0">Transactions</h1>
-      <div class="row">
-        <MonthPicker v-model="month" allow-all />
-        <button class="primary" @click="showAdd = true">+ Add expense</button>
-      </div>
-    </div>
-
-    <div class="card" style="margin-bottom: 14px">
-      <div class="row wrap">
-        <input v-model="search" placeholder="Search payee, narration, note…" style="width: 260px" />
-        <select :value="store.filter.categoryId === undefined ? '' : String(store.filter.categoryId)" @change="setCategory">
-          <option value="">All categories</option>
-          <option value="null">Uncategorized</option>
-          <option v-for="c in categories.items" :key="c.id" :value="String(c.id)">{{ c.icon }} {{ c.name }}</option>
-        </select>
-        <button class="sm" title="Add or delete categories" @click="manageCategories = { assignTo: null }">Manage categories</button>
-        <div class="row" style="gap: 4px">
-          <button v-for="k in (['all', 'expense', 'income', 'settlement', 'transfer', 'ignored'] as const)" :key="k" class="sm"
-            :class="{ primary: store.filter.kind === k }" @click="setKind(k)">
-            {{ k === 'all' ? 'All' : kindLabel[k] }}
-          </button>
+    <StickyHeader>
+      <div class="row between">
+        <h1 style="margin: 0">Transactions</h1>
+        <div class="row">
+          <div v-if="store.range" class="row">
+            <strong>{{ rangeLabel }}</strong>
+            <button class="sm" title="Browse by month instead" @click="month = selectedMonth">By month</button>
+          </div>
+          <MonthPicker v-else v-model="month" allow-all />
+          <button class="primary" title="Add expense (⌘N)" @click="showAdd = true"><Icon name="plus" :size="15" :stroke="2.4" /> Add expense</button>
         </div>
-        <button class="sm" :class="{ primary: store.filter.needsReview }" @click="toggleReview">Needs review</button>
-        <span class="spacer" />
-        <span class="small muted">{{ pageInfo }}</span>
-        <button class="sm" :disabled="!store.filter.offset" @click="page(-1)">‹</button>
-        <button class="sm" :disabled="(store.filter.offset ?? 0) + (store.filter.limit ?? 100) >= store.total" @click="page(1)">›</button>
       </div>
+
+      <div class="card filter-card">
+        <div class="row wrap">
+          <label class="search">
+            <Icon name="search" :size="15" />
+            <input ref="searchInput" v-model="search" placeholder="Search payee, narration, note…" />
+            <kbd>⌘F</kbd>
+          </label>
+          <select :value="store.filter.categoryId === undefined ? '' : String(store.filter.categoryId)" @change="setCategory">
+            <option value="">All categories</option>
+            <option value="null">Uncategorized</option>
+            <option v-for="c in categories.items" :key="c.id" :value="String(c.id)">{{ c.icon }} {{ c.name }}</option>
+          </select>
+          <select v-if="budgets.statuses.length" :value="store.filter.budgetId === undefined ? '' : String(store.filter.budgetId)"
+            :class="{ 'budget-on': store.filter.budgetId !== undefined }" title="Only the expenses a budget counts, over its current period" @change="setBudget">
+            <option value="">All budgets</option>
+            <option v-for="b in budgets.statuses" :key="b.id" :value="String(b.id)">{{ budgetLabel(b, categories.name) }}</option>
+          </select>
+          <button class="sm" title="Add or delete categories" @click="manageCategories = { assignTo: null }">Manage categories</button>
+          <div class="row" style="gap: 4px">
+            <button v-for="k in (['all', 'expense', 'income', 'settlement', 'transfer', 'ignored'] as const)" :key="k" class="sm"
+              :class="{ primary: store.filter.kind === k }" @click="setKind(k)">
+              {{ k === 'all' ? 'All' : kindLabel[k] }}
+            </button>
+          </div>
+          <button class="sm" :class="{ primary: store.filter.needsReview }" @click="toggleReview">Needs review</button>
+          <span class="spacer" />
+          <div class="seg" role="group" aria-label="Order">
+            <button class="sm" :class="{ on: store.filter.sort !== 'amount' }" title="Newest first" @click="setSort('date')"><Icon name="clock" :size="13" /> Newest</button>
+            <button class="sm" :class="{ on: store.filter.sort === 'amount' }" title="Largest first" @click="setSort('amount')"><Icon name="bars" :size="13" /> Largest</button>
+          </div>
+          <span class="small muted">{{ pageInfo }}</span>
+          <button class="sm" :disabled="!store.filter.offset" @click="page(-1)">‹</button>
+          <button class="sm" :disabled="(store.filter.offset ?? 0) + (store.filter.limit ?? 100) >= store.total" @click="page(1)">›</button>
+        </div>
+      </div>
+    </StickyHeader>
+
+    <div v-if="dormantShown" class="callout dormant-note">
+      <span class="callout-icon"><Icon name="clock" :size="16" /></span>
+      <span class="small">
+        <strong>{{ month && isDormantMonth(month) ? monthLabel(month) : 'Some of these' }}</strong>
+        {{ month && isDormantMonth(month) ? 'is' : 'are' }} before tracking began on {{ startLabel }}. These transactions are kept but dormant: no total,
+        budget or chart counts them.
+      </span>
+      <span class="spacer" />
+      <RouterLink to="/settings" class="small">Change the start date →</RouterLink>
     </div>
 
     <div class="card" style="padding: 0">
@@ -300,16 +421,18 @@ const channelLabel: Record<Transaction['channel'], string> = {
             <th>Category</th>
             <th>Via</th>
             <th class="num">Amount</th>
+            <th v-if="store.filter.budgetId !== undefined" class="num running" title="Budget spending up to and including each transaction">Running total</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="t in store.items" :key="t.id" class="clickable" :style="t.kind !== 'expense' ? 'opacity:.65' : ''" @click="editing = t">
+          <tr v-for="t in store.items" :key="t.id" class="clickable" :class="{ dormant: isDormant(t.postedAt) }" :style="t.kind !== 'expense' ? 'opacity:.65' : ''" @click="editing = t">
             <td class="small muted" style="white-space: nowrap">{{ fmtDateTime(t.postedAt) }}</td>
             <td>
               <div style="font-weight: 500">{{ t.payee }}</div>
               <div v-if="t.note || t.vpa" class="small muted">{{ t.note || t.vpa }}</div>
-              <span v-if="t.needsReview" class="chip" style="--chip: var(--warn)">needs review</span>
+              <span v-if="isDormant(t.postedAt)" class="chip" :title="`Before tracking began on ${startLabel}; not counted anywhere`">dormant</span>
+              <span v-else-if="t.needsReview" class="chip" style="--chip: var(--warn)">needs review</span>
               <span v-if="needsDescription(t)" class="chip" style="--chip: var(--warn)" title="Open it and say what this was">what was it?</span>
               <span v-if="t.kind !== 'expense'" class="chip" style="margin-left: 4px">{{ kindLabel[t.kind] }}</span>
             </td>
@@ -331,19 +454,33 @@ const channelLabel: Record<Transaction['channel'], string> = {
                 <option value="new">+ New category…</option>
               </select>
             </td>
-            <td class="small muted">{{ channelLabel[t.channel] }}<span v-if="t.source !== 'manual'"> · {{ t.source }}</span></td>
+            <td class="small muted" style="white-space: nowrap">{{ channelLabel[t.channel] }}<span v-if="t.source !== 'manual'"> · {{ t.source }}</span></td>
             <td class="num money" :class="t.direction === 'credit' ? 'ok-text' : ''">
               {{ t.direction === 'credit' ? '+' : '' }}{{ formatINR(t.amountPaise) }}
               <div v-if="t.mySharePaise != null && t.mySharePaise !== t.amountPaise" class="small muted" style="font-family: inherit" title="Split with friends; only your share counts as spending">
                 your share {{ formatINR(t.mySharePaise) }}
               </div>
+              <div
+                v-if="t.waivedPaise > 0"
+                class="small muted"
+                style="font-family: inherit"
+                :title="`${formatINR(t.waivedPaise)} waived${t.waiverNote ? ` (${t.waiverNote})` : ''}; only ${formatINR(t.spendPaise)} counts as spending`"
+              >
+                {{ formatINR(t.waivedPaise) }} waived · counts {{ formatINR(t.spendPaise) }}
+              </div>
+            </td>
+            <td v-if="store.filter.budgetId !== undefined" class="num money running">
+              <template v-if="t.budgetShare">
+                <span :class="runningClass(t.budgetShare.runningPaise)" :title="`Budget spending up to and including this one`">{{ formatINR(t.budgetShare.runningPaise) }}</span>
+                <div class="small muted" style="font-family: inherit" :title="`What this transaction adds to the budget`">+{{ formatINR(t.budgetShare.countedPaise) }}</div>
+              </template>
             </td>
             <td @click.stop><button class="ghost sm danger" title="Delete permanently" @click="confirmDelete = t">✕</button></td>
           </tr>
         </tbody>
       </table>
       <div v-else-if="!store.loading" class="empty">
-        No transactions match{{ month ? ` in ${monthLabel(month)}` : '' }}. Add one with the button above, or set up Gmail sync in Settings.
+        No transactions match{{ store.range ? ` between ${rangeLabel}` : month ? ` in ${monthLabel(month)}` : '' }}. Add one with the button above, or set up Gmail sync in Settings.
       </div>
     </div>
 
@@ -434,3 +571,17 @@ const channelLabel: Record<Transaction['channel'], string> = {
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.budget-on { border-color: var(--accent); color: var(--accent); }
+.running { white-space: nowrap; }
+.dormant-note { --tone: var(--fg-muted); }
+.search { position: relative; display: flex; align-items: center; width: 280px; color: var(--fg-faint); }
+.search > svg { position: absolute; left: 11px; pointer-events: none; }
+.search > input { width: 100%; padding-left: 33px; padding-right: 44px; }
+.search > kbd { position: absolute; right: 8px; pointer-events: none; }
+.search:focus-within { color: var(--accent); }
+.search:focus-within > kbd { opacity: 0; }
+tr.dormant td { opacity: 0.5; }
+tr.dormant:hover td { opacity: 0.8; }
+</style>

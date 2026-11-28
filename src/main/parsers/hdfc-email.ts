@@ -203,11 +203,12 @@ function extractPayee(
 
   // 2026 template: "... towards VPA paytm.s2t668h@pty (Suresh Kumar) on 11-10-26." The bracketed
   // name is the merchant or person as registered with UPI, which beats anything derived from the ID.
+  // HDFC often masks the ID ("***********2910@okhdfcbank"), so '*' is allowed in it.
   const vpaName = tryPatterns([
     direction === 'debit'
-      ? /\b(?:to|towards)\s+VPA\s+[a-z0-9._-]+@[a-z0-9.]+\s*\(([^)]+)\)/i
-      : /\b(?:by|from)\s+(?:a\/c linked to\s+)?VPA\s+[a-z0-9._-]+@[a-z0-9.]+\s*\(([^)]+)\)/i,
-    /\bVPA\s+[a-z0-9._-]+@[a-z0-9.]+\s*\(([^)]+)\)/i
+      ? /\b(?:to|towards)\s+VPA\s+[a-z0-9._*-]+@[a-z0-9.]+\s*\(([^)]+)\)/i
+      : /\b(?:by|from)\s+(?:a\/c linked to\s+)?VPA\s+[a-z0-9._*-]+@[a-z0-9.]+\s*\(([^)]+)\)/i,
+    /\bVPA\s+[a-z0-9._*-]+@[a-z0-9.]+\s*\(([^)]+)\)/i
   ])
   if (vpaName) return { payee: vpaName, confident: true }
 

@@ -71,8 +71,8 @@ describe('category split', () => {
   })
 
   it('counts the part in a category budget', () => {
-    createBudget({ scope: 'category', categoryId: ENTERTAINMENT, period: 'monthly', weekStart: 1, limitPaise: 100000, warnPct: 80 })
-    const s = budgetStatuses(dayjs('2026-11-04')).find((b) => b.categoryId === ENTERTAINMENT)
+    createBudget({ scope: 'category', categoryIds: [ENTERTAINMENT], name: null, period: 'monthly', weekStart: 1, limitPaise: 100000, warnPct: 80 })
+    const s = budgetStatuses(dayjs('2026-11-04')).find((b) => b.categoryIds.includes(ENTERTAINMENT))
     expect(s?.spentPaise).toBe(47628)
   })
 

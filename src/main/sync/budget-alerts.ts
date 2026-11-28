@@ -3,6 +3,7 @@ import { budgetStatuses } from '../db/repo/budgets'
 import { listCategories } from '../db/repo/categories'
 import { getSetting, setSetting } from '../db/repo/settings'
 import { formatINR } from '@shared/money'
+import { budgetLabel } from '@shared/budgets'
 
 /**
  * Compare budgets against spend; return messages for any budget that newly crossed its
@@ -18,7 +19,7 @@ export function checkBudgetsAndNotify(): string[] {
     const key = `alerted:${s.id}:${s.periodStart}:${s.state}`
     if (getSetting(key)) continue
     setSetting(key, new Date().toISOString())
-    const label = s.scope === 'overall' ? 'All spending' : (cats.get(s.categoryId ?? -1)?.name ?? 'Category')
+    const label = budgetLabel(s, (id) => cats.get(id)?.name ?? 'Category')
     const msg =
       s.state === 'over'
         ? `${label}: over the ${s.period} limit by ${formatINR(s.spentPaise - s.limitPaise)} (${formatINR(s.spentPaise)} of ${formatINR(s.limitPaise)})`

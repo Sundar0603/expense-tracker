@@ -5,6 +5,7 @@ import { useSyncStore } from '../stores/sync'
 import { guard, useToast } from '../composables/useToast'
 import { fmtDateTime } from '../composables/useDates'
 import Modal from '../components/Modal.vue'
+import BackupCard from '../components/BackupCard.vue'
 
 const settings = useSettingsStore()
 const sync = useSyncStore()
@@ -128,6 +129,7 @@ async function saveTrackingStart(): Promise<void> {
   <div>
     <h1>Settings</h1>
     <div class="grid cols-2">
+      <BackupCard style="grid-column: 1 / -1" />
       <div class="card">
         <h2>Gmail connection</h2>
         <p class="small muted">
@@ -232,8 +234,9 @@ async function saveTrackingStart(): Promise<void> {
           <button class="sm" style="margin-top: 18px" @click="saveTrackingStart">Save</button>
         </div>
         <p class="small muted" style="margin-top: 4px">
-          Email alerts and statement rows dated before this day are skipped. Defaults to the first of the current month, so a
-          fresh install starts clean. Move it earlier later if you want to backfill.
+          Figures start from this day. Transactions already saved from before it stay in Transactions, marked dormant, but
+          nothing counts them. New email alerts from before it are skipped. Move it earlier to bring dormant
+          transactions back.
         </p>
         <p v-if="sync.last" class="small muted" style="margin-top: 12px">
           Last run: {{ sync.last.fetched }} emails fetched, {{ sync.last.inserted }} added, {{ sync.last.skippedDuplicate }} already known,
@@ -254,15 +257,16 @@ async function saveTrackingStart(): Promise<void> {
         <div class="row" style="margin-bottom: 12px">
           <button @click="exportCsv">Export all transactions as CSV…</button>
         </div>
+        <h3 style="margin: 16px 0 8px; font-size: 13px; font-weight: 650">Encrypted copy to keep elsewhere</h3>
         <label class="field" style="margin-bottom: 8px">
-          Backup passphrase (needed to restore; not stored anywhere)
+          Passphrase (needed to restore it; not stored anywhere)
           <input v-model="passphrase" type="password" autocomplete="off" placeholder="at least 8 characters" />
         </label>
         <div class="row">
           <button :disabled="busy || passphrase.length < 8" @click="backup">Save encrypted backup…</button>
           <button class="danger" :disabled="busy || passphrase.length < 8" @click="confirmRestore = true">Restore from backup…</button>
         </div>
-        <p class="small muted" style="margin-bottom: 0">Backups are AES-256 encrypted copies of the database without your Gmail or AI keys.</p>
+        <p class="small muted" style="margin-bottom: 0">An AES-256 encrypted file you can put on another drive or in the cloud. Automatic backups above happen on their own.</p>
       </div>
 
       <div class="card">

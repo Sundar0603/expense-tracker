@@ -4,6 +4,7 @@ import dayjs from 'dayjs'
 import { getDb } from '../db/connection'
 import { listCategories } from '../db/repo/categories'
 import { budgetStatuses } from '../db/repo/budgets'
+import { budgetLabel } from '@shared/budgets'
 import { listTransactions } from '../db/repo/transactions'
 import type { AiPrivacy, Category, Transaction } from '@shared/types'
 import { formatINR } from '@shared/money'
@@ -126,7 +127,8 @@ export function makeTools(privacy: AiPrivacy) {
       execute: async () => {
         const cats = listCategories()
         return budgetStatuses().map((b) => ({
-          name: b.scope === 'overall' ? 'All spending' : (cats.find((c) => c.id === b.categoryId)?.name ?? 'Category'),
+          name: budgetLabel(b, (id) => cats.find((c) => c.id === id)?.name ?? 'Category'),
+          categories: b.scope === 'category' ? b.categoryIds.map((id) => cats.find((c) => c.id === id)?.name ?? 'Category') : undefined,
           period: b.period,
           limit: money(b.limitPaise),
           spent: money(b.spentPaise),
@@ -149,7 +151,7 @@ export function makeTools(privacy: AiPrivacy) {
         const cid = categoryId(category)
         const cats = listCategories()
         const rows = listTransactions({ from, to, kind: 'expense', categoryId: cid === undefined ? undefined : cid, categorized: true, search: payeeContains, limit })
-        return rows.map((r) => ({ date: r.postedAt.slice(0, 10), payee: r.payee, amount: money(r.mySharePaise ?? r.amountPaise), splitBillTotal: r.mySharePaise !== null ? money(r.amountPaise) : undefined, category: categoryLabel(r, cats), note: r.note ?? undefined }))
+        return rows.map((r) => ({ date: r.postedAt.slice(0, 10), payee: r.payee, amount: money(r.spendPaise), splitBillTotal: r.mySharePaise !== null ? money(r.amountPaise) : undefined, waived: r.waivedPaise > 0 ? money(r.waivedPaise) : undefined, category: categoryLabel(r, cats), note: r.note ?? undefined }))
       }
     })
   }
